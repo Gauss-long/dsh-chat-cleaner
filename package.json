@@ -1,0 +1,124 @@
+{
+  "name": "dsh-conversation-cleaner",
+  "version": "0.1.0",
+  "description": "DeepSeek Harness (DSH) plugin to permanently delete conversations (moving beyond archive-only) with selective cleanup of uploaded attachments, generated files/folders, and bound workspaces.",
+  "type": "module",
+  "license": "MIT",
+  "author": {
+    "name": "Gauss-long",
+    "email": "869150368@qq.com",
+    "url": "https://github.com/Gauss-long"
+  },
+  "homepage": "https://github.com/Gauss-long/dsh-conversation-cleaner#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Gauss-long/dsh-conversation-cleaner.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Gauss-long/dsh-conversation-cleaner/issues"
+  },
+  "icon": "./assets/logo.svg",
+  "keywords": [
+    "deepseek",
+    "deepseek-harness",
+    "harness",
+    "dsh",
+    "dsh-plugin",
+    "conversation",
+    "session",
+    "cleanup",
+    "delete",
+    "trash"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "main": "lib/index.js",
+  "types": "lib/types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/types/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./client": {
+      "types": "./lib/types/client/index.d.ts",
+      "default": "./lib/client.js"
+    },
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./icon": "./assets/logo.svg",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "files": [
+    "assets/logo.svg",
+    "cordis.patch.yml",
+    "lib",
+    "locale",
+    "LICENSE",
+    "README.md",
+    "README_ZH.md"
+  ],
+  "engines": {
+    "dsh": ">=0.3.0-rc.1 <0.4.0",
+    "node": ">=20"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-context-menu"
+      ]
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "node -e \"require('node:fs').rmSync('lib',{recursive:true,force:true})\" && tsc -p tsconfig.build.json && tsdown --config-loader native -c tsdown.config.mjs",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm run build && npm test",
+    "clean": "node -e \"require('node:fs').rmSync('lib',{recursive:true,force:true})\"",
+    "prepack": "npm run build"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.2.0",
+    "@deepseek-ai/schemastery": ">=3.20.0 <4",
+    "@deepseek-ai/dsh-client-locale": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-context-menu": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-primitives": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-slots": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-host-webserver": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-session": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-session-persistence": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-session-store": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-workspace": "^0.3.0-rc.1",
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "4.2.0",
+    "@deepseek-ai/dsh-client-locale": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-context-menu": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-primitives": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-slots": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-host-webserver": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-session": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-session-persistence": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-session-store": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-workspace": "0.3.0-rc.1",
+    "@deepseek-ai/schemastery": "3.20.0",
+    "@types/node": "^22.0.0",
+    "@types/react": "~18.3.1",
+    "@types/react-dom": "~18.3.1",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "tsdown": "^0.23.10",
+    "typescript": "^5.8.0",
+    "vitest": "^3.2.0"
+  }
+}

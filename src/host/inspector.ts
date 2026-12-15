@@ -1,0 +1,848 @@
+import { lstat, readdir, readFile } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import type {
+  ArtifactCandidate,
+  AttachmentCandidate,
+  AttachmentSource,
+  InspectSessionResponse,
+  SessionActivitySummary,
+  WorkspaceCandidate,
+} from '../shared/types.ts'
+import type { DshPaths } from './dsh-paths.ts'
+import { comparablePath, isProtectedSystemPath, isSubPathOrEqual } from './path-safety.ts'
+import { computePathSize } from './trash.ts'
+
+export interface MinimalSessionHeader {
+  readonly id: string
+  readonly createdAt: number
+  readonly cwd?: string
+  readonly parentSession?: string
+  readonly origin?: string
+}
+
+export interface MinimalSessionSnapshot {
+  readonly header: MinimalSessionHeader
+  readonly revision: string
+  readonly sizeBytes?: number
+  readonly location?: { readonly kind: string; readonly path: string }
+}
+
+export interface MinimalSessionEvent {
+  readonly seq?: number
+  readonly type: string
+  readonly data: unknown
+}
+
+export interface MinimalSessionReadHandle {
+  read(offset?: number, length?: number, options?: { readonly signal?: AbortSignal }): Promise<{
+    readonly events: readonly MinimalSessionEvent[]
+  }>
+  close(): Promise<void>
+}
+
+export interface MinimalSessionPersistence {
+  stat(id: string, options?: { readonly signal?: AbortSignal }): Promise<MinimalSessionSnapshot | undefined>
+  open(id: string, access: 'read' | 'write', options?: { readonly signal?: AbortSignal }): Promise<MinimalSessionReadHandle>
+  list(options?: { readonly signal?: AbortSignal }): Promise<readonly MinimalSessionSnapshot[]>
+  flush(): Promise<void>
+}
+
+export interface MinimalWorkspace {
+  readonly id: string
+  readonly path: string
+  readonly title: string
+  readonly sessionIds: readonly string[]
+}
+
+export interface MinimalSessionActivity {
+  readonly kind: string
+}
+
+export interface InspectorDeps {
+  readonly sessionPersistence: MinimalSessionPersistence
+  readonly workspaceRegistry: {
+    list(): readonly MinimalWorkspace[]
+  }
+  readonly sessions?: {
+    get(id: string): unknown
+  }
+  readonly checkSessionActivity?: (sessionId: string) => Promise<readonly MinimalSessionActivity[]>
+}
+
+const ATTACHMENT_ID_RE = /^sha256:([a-f0-9]{64})$/u
+
+const FILE_CREATION_TOOL_RE = /(?:write|create|save|edit|replace|patch|mkdir|make_dir|append|touch|notebook)/iu
+
+const PATH_ARG_KEYS = [
+  'path',
+  'file_path',
+  'filePath',
+  'target_path',
+  'targetPath',
+  'output_path',
+  'outputPath',
+  'targetFile',
+  'TargetFile',
+  'Path',
+  'directory',
+  'dir_path',
+  'dirPath',
+  'dest',
+  'destination',
+  'filename',
+] as const
+
+interface RawAttachmentRef {
+  readonly id: string
+  readonly kind: 'image' | 'file'
+  readonly source: AttachmentSource
+  readonly name?: string
+}
+
+interface RawArtifactRef {
+  readonly rawPath: string
+  readonly sourceTool: string
+}
+
+interface SessionScanCacheEntry {
+  readonly revision: string
+  readonly title: string
+  readonly attachmentIds: ReadonlySet<string>
+}
+
+/**
+ * Collect all descendant subagent sessions rooted at `targetSessionId`.
+ * Safely handles sessions with zero subagents (returns `[]`) and cyclic graphs.
+ */
+export function collectDescendantSubagents(
+  targetSessionId: string,
+  allSnapshots: readonly MinimalSessionSnapshot[],
+): MinimalSessionSnapshot[] {
+  const childrenByParent = new Map<string, MinimalSessionSnapshot[]>()
+  for (const snap of allSnapshots) {
+    const parent = snap.header.parentSession
+    if (snap.header.origin === 'subagent' && typeof parent === 'string' && parent.length > 0) {
+      let bucket = childrenByParent.get(parent)
+      if (!bucket) {
+        bucket = []
+        childrenByParent.set(parent, bucket)
+      }
+      bucket.push(snap)
+    }
+  }
+
+  const descendants: MinimalSessionSnapshot[] = []
+  const visited = new Set<string>([targetSessionId])
+  const queue: string[] = [targetSessionId]
+
+  while (queue.length > 0) {
+    const currentId = queue.shift()!
+    const children = childrenByParent.get(currentId)
+    if (!children) continue
+    for (const child of children) {
+      if (visited.has(child.header.id)) continue
+      visited.add(child.header.id)
+      descendants.push(child)
+      queue.push(child.header.id)
+    }
+  }
+
+  return descendants
+}
+
+export class SessionInspector {
+  private readonly sessionCache = new Map<string, SessionScanCacheEntry>()
+
+  constructor(
+    private readonly deps: InspectorDeps,
+    private readonly dshPaths: DshPaths,
+  ) {}
+
+  async inspect(sessionId: string, signal?: AbortSignal): Promise<InspectSessionResponse | undefined> {
+    signal?.throwIfAborted()
+    const snapshot = await this.deps.sessionPersistence.stat(sessionId, { signal })
+    if (snapshot === undefined) return undefined
+
+    let allSnapshots: readonly MinimalSessionSnapshot[] = []
+    try {
+      allSnapshots = await this.deps.sessionPersistence.list({ signal })
+    } catch {
+      allSnapshots = [snapshot]
+    }
+
+    const subagentSnapshots = collectDescendantSubagents(sessionId, allSnapshots)
+    const subagentSessionIds = subagentSnapshots.map(s => s.header.id)
+    const familyIdSet = new Set<string>([sessionId, ...subagentSessionIds])
+
+    const mainEvents = await this.readAllEvents(sessionId, signal)
+    const subagentEventLists: MinimalSessionEvent[][] = []
+    for (const subSnap of subagentSnapshots) {
+      try {
+        subagentEventLists.push(await this.readAllEvents(subSnap.header.id, signal))
+      } catch {
+        // Skip unreadable subagent logs cleanly without failing inspection.
+      }
+    }
+    const allEvents: MinimalSessionEvent[] = [...mainEvents, ...subagentEventLists.flat()]
+
+    const header = snapshot.header
+    const cwd = typeof header.cwd === 'string' && header.cwd.length > 0 ? header.cwd : undefined
+
+    const sessionDir = await this.resolveSessionDir(sessionId, snapshot)
+    let sessionSizeBytes = sessionDir
+      ? (await computePathSize(sessionDir, 500)).sizeBytes
+      : (snapshot.sizeBytes ?? 0)
+
+    const seenDirs = new Set<string>([comparablePath(sessionDir)])
+    const subagentSessionDirs: string[] = []
+    for (const subSnap of subagentSnapshots) {
+      const subDir = await this.resolveSessionDir(subSnap.header.id, subSnap)
+      const cmp = comparablePath(subDir)
+      if (!seenDirs.has(cmp)) {
+        seenDirs.add(cmp)
+        subagentSessionDirs.push(subDir)
+        sessionSizeBytes += (await computePathSize(subDir, 500)).sizeBytes
+      }
+    }
+
+    const projCachePathSet = new Set<string>()
+    for (const id of familyIdSet) {
+      for (const p of await this.findProjCachePaths(id)) {
+        projCachePathSet.add(p)
+      }
+    }
+    const projCachePaths = [...projCachePathSet]
+    let projCacheSizeBytes = 0
+    for (const p of projCachePaths) {
+      projCacheSizeBytes += (await computePathSize(p, 10)).sizeBytes
+    }
+
+    const title = extractTitle(mainEvents, sessionId)
+    const rawAttachments = mergeRawAttachments(
+      extractAttachments(mainEvents, false),
+      ...subagentEventLists.map(evList => extractAttachments(evList, true)),
+    )
+    const attachmentUsageMap = await this.buildOtherSessionAttachmentUsage(familyIdSet, allSnapshots, signal)
+    const attachments = await this.resolveAttachments(rawAttachments, attachmentUsageMap)
+
+    const rawArtifacts = extractArtifacts(allEvents)
+    const artifacts = await this.resolveArtifacts(rawArtifacts, cwd)
+    const workspace = await this.resolveWorkspaceCandidate(familyIdSet, cwd, allSnapshots, signal)
+    const activity = await this.resolveActivity(sessionId)
+
+    return {
+      sessionId,
+      title,
+      createdAt: header.createdAt,
+      ...(cwd ? { cwd } : {}),
+      sessionDir,
+      sessionSizeBytes,
+      subagentSessionIds,
+      subagentSessionDirs,
+      projCachePaths,
+      projCacheSizeBytes,
+      activity,
+      attachments,
+      artifacts,
+      ...(workspace ? { workspace } : {}),
+    }
+  }
+
+  private async readAllEvents(sessionId: string, signal?: AbortSignal): Promise<MinimalSessionEvent[]> {
+    const handle = await this.deps.sessionPersistence.open(sessionId, 'read', { signal })
+    const all: MinimalSessionEvent[] = []
+    try {
+      let offset = 0
+      const pageSize = 1000
+      while (true) {
+        signal?.throwIfAborted()
+        const result = await handle.read(offset, pageSize, { signal })
+        if (result.events.length === 0) break
+        all.push(...result.events)
+        if (result.events.length < pageSize) break
+        offset += result.events.length
+      }
+    } finally {
+      await handle.close()
+    }
+    return all
+  }
+
+  private async resolveSessionDir(sessionId: string, snapshot: MinimalSessionSnapshot): Promise<string> {
+    if (snapshot.location?.path) {
+      return dirname(snapshot.location.path)
+    }
+    try {
+      const buckets = await readdir(this.dshPaths.sessionsDir, { withFileTypes: true })
+      for (const bucket of buckets) {
+        if (!bucket.isDirectory()) continue
+        const candidate = join(this.dshPaths.sessionsDir, bucket.name, sessionId)
+        try {
+          const st = await lstat(candidate)
+          if (st.isDirectory()) return candidate
+        } catch {
+          // Continue searching buckets.
+        }
+      }
+    } catch {
+      // Missing sessions root.
+    }
+    return join(this.dshPaths.sessionsDir, sessionId)
+  }
+
+  private async findProjCachePaths(sessionId: string): Promise<string[]> {
+    const matches: string[] = []
+    try {
+      const entries = await readdir(this.dshPaths.projCacheSessionsDir, { withFileTypes: true })
+      for (const entry of entries) {
+        if (
+          entry.name === sessionId
+          || entry.name === `${sessionId}.json`
+          || entry.name.startsWith(`${sessionId}.`)
+        ) {
+          matches.push(join(this.dshPaths.projCacheSessionsDir, entry.name))
+        }
+      }
+    } catch {
+      // Directory may not exist yet.
+    }
+    return matches
+  }
+
+  private async getCachedSessionScan(
+    snap: MinimalSessionSnapshot,
+    signal?: AbortSignal,
+  ): Promise<SessionScanCacheEntry> {
+    const cached = this.sessionCache.get(snap.header.id)
+    if (cached && cached.revision === snap.revision) {
+      return cached
+    }
+
+    const attachmentIds = new Set<string>()
+    let title = snap.header.id
+    try {
+      const events = await this.readAllEvents(snap.header.id, signal)
+      title = extractTitle(events, snap.header.id)
+      for (const ref of extractAttachments(events)) {
+        attachmentIds.add(ref.id)
+      }
+    } catch {
+      // Skip unreadable historical sessions cleanly.
+    }
+
+    const entry: SessionScanCacheEntry = {
+      revision: snap.revision,
+      title,
+      attachmentIds,
+    }
+    this.sessionCache.set(snap.header.id, entry)
+    return entry
+  }
+
+  private async buildOtherSessionAttachmentUsage(
+    familyIdSet: ReadonlySet<string>,
+    allSnapshots: readonly MinimalSessionSnapshot[],
+    signal?: AbortSignal,
+  ): Promise<Map<string, { count: number; titles: string[] }>> {
+    const usage = new Map<string, { count: number; titles: string[] }>()
+
+    const activeIds = new Set(allSnapshots.map(s => s.header.id))
+    for (const cachedId of this.sessionCache.keys()) {
+      if (!activeIds.has(cachedId)) this.sessionCache.delete(cachedId)
+    }
+
+    // Group attachments by root user conversation (subagents roll up into their
+    // parent user conversation rather than inflating shared counts).
+    const rootBySessionId = new Map<string, MinimalSessionSnapshot>()
+    const byId = new Map(allSnapshots.map(s => [s.header.id, s]))
+
+    const findRootSession = (snap: MinimalSessionSnapshot): MinimalSessionSnapshot => {
+      let current: MinimalSessionSnapshot | undefined = snap
+      const seen = new Set<string>()
+      while (
+        current
+        && current.header.origin === 'subagent'
+        && typeof current.header.parentSession === 'string'
+        && !seen.has(current.header.id)
+      ) {
+        seen.add(current.header.id)
+        const parent = byId.get(current.header.parentSession)
+        if (!parent) break
+        current = parent
+      }
+      return current ?? snap
+    }
+
+    for (const snap of allSnapshots) {
+      if (familyIdSet.has(snap.header.id)) continue
+      rootBySessionId.set(snap.header.id, findRootSession(snap))
+    }
+
+    const pending = allSnapshots.filter((s) => {
+      if (familyIdSet.has(s.header.id)) return false
+      const root = rootBySessionId.get(s.header.id)
+      if (root && familyIdSet.has(root.header.id)) return false
+      return true
+    })
+
+    const rootAttachmentSets = new Map<string, { title: string; ids: Set<string> }>()
+    const concurrency = 6
+    let cursor = 0
+
+    const worker = async (): Promise<void> => {
+      while (cursor < pending.length) {
+        signal?.throwIfAborted()
+        const snap = pending[cursor++]
+        if (!snap) continue
+        const scan = await this.getCachedSessionScan(snap, signal)
+        const root = rootBySessionId.get(snap.header.id) ?? snap
+        let rootEntry = rootAttachmentSets.get(root.header.id)
+        if (!rootEntry) {
+          const rootScan = root.header.id === snap.header.id
+            ? scan
+            : await this.getCachedSessionScan(root, signal)
+          rootEntry = { title: rootScan.title, ids: new Set<string>() }
+          rootAttachmentSets.set(root.header.id, rootEntry)
+        }
+        for (const id of scan.attachmentIds) {
+          rootEntry.ids.add(id)
+        }
+      }
+    }
+
+    await Promise.all(Array.from({ length: Math.min(concurrency, pending.length) }, () => worker()))
+
+    for (const rootEntry of rootAttachmentSets.values()) {
+      for (const attId of rootEntry.ids) {
+        let bucket = usage.get(attId)
+        if (!bucket) {
+          bucket = { count: 0, titles: [] }
+          usage.set(attId, bucket)
+        }
+        bucket.count += 1
+        if (bucket.titles.length < 3 && !bucket.titles.includes(rootEntry.title)) {
+          bucket.titles.push(rootEntry.title)
+        }
+      }
+    }
+
+    return usage
+  }
+
+  private async resolveAttachments(
+    refs: readonly RawAttachmentRef[],
+    usageMap: ReadonlyMap<string, { count: number; titles: string[] }>,
+  ): Promise<AttachmentCandidate[]> {
+    const results: AttachmentCandidate[] = []
+    for (const ref of refs) {
+      const match = ATTACHMENT_ID_RE.exec(ref.id)
+      if (!match) continue
+      const digest = match[1]
+      if (!digest) continue
+      const prefix = digest.slice(0, 2)
+
+      const existingPathSet = new Set<string>()
+      let totalSize = 0
+
+      if (ref.kind === 'image') {
+        const objPath = join(this.dshPaths.attachmentImagesDir, prefix, digest)
+        const st = await safeLstat(objPath)
+        if (st?.isFile()) {
+          existingPathSet.add(objPath)
+          totalSize += st.size
+        }
+      } else {
+        const fileDir = join(this.dshPaths.attachmentFilesDir, prefix, digest)
+        const namedPath = ref.name ? join(fileDir, ref.name) : undefined
+        if (namedPath) {
+          const st = await safeLstat(namedPath)
+          if (st?.isFile()) {
+            existingPathSet.add(namedPath)
+            totalSize += st.size
+          }
+        }
+        if (existingPathSet.size === 0) {
+          try {
+            const entries = await readdir(fileDir, { withFileTypes: true })
+            for (const entry of entries) {
+              if (!entry.isFile()) continue
+              const candidate = join(fileDir, entry.name)
+              const st = await safeLstat(candidate)
+              if (st) {
+                existingPathSet.add(candidate)
+                totalSize += st.size
+              }
+            }
+          } catch {
+            // Directory absent.
+          }
+        }
+        const canonicalObj = join(this.dshPaths.attachmentFileObjectsDir, prefix, digest)
+        const canonicalStat = await safeLstat(canonicalObj)
+        if (canonicalStat?.isFile()) {
+          existingPathSet.add(canonicalObj)
+          if (totalSize === 0) totalSize += canonicalStat.size
+        }
+      }
+
+      // Check resized image cache variants matching `<digest>*`.
+      try {
+        const cacheEntries = await readdir(this.dshPaths.attachmentCacheDir, { withFileTypes: true })
+        for (const entry of cacheEntries) {
+          if (entry.name.includes(digest)) {
+            const p = join(this.dshPaths.attachmentCacheDir, entry.name)
+            const st = await safeLstat(p)
+            if (st) {
+              existingPathSet.add(p)
+              totalSize += st.size
+            }
+          }
+        }
+      } catch {
+        // Cache directory absent.
+      }
+
+      if (existingPathSet.size === 0) continue
+      const [primaryPath, ...extraPaths] = [...existingPathSet]
+      if (!primaryPath) continue
+
+      const usage = usageMap.get(ref.id)
+      const sharedCount = usage?.count ?? 0
+      results.push({
+        id: ref.id,
+        kind: ref.kind,
+        source: ref.source,
+        name: ref.name ?? basename(primaryPath),
+        path: primaryPath,
+        extraPaths,
+        sizeBytes: totalSize,
+        sharedByOtherSessions: sharedCount > 0,
+        sharedCount,
+        ...(usage && usage.titles.length > 0 ? { sharedSessionTitles: usage.titles } : {}),
+      })
+    }
+    return results
+  }
+
+  private async resolveArtifacts(
+    rawRefs: readonly RawArtifactRef[],
+    cwd?: string,
+  ): Promise<ArtifactCandidate[]> {
+    const seen = new Map<string, ArtifactCandidate>()
+    const cwdCmp = cwd ? comparablePath(cwd) : undefined
+
+    for (const ref of rawRefs) {
+      let resolvedPath: string
+      if (isAbsolute(ref.rawPath)) {
+        resolvedPath = resolve(ref.rawPath)
+      } else if (cwd) {
+        resolvedPath = resolve(cwd, ref.rawPath)
+      } else {
+        continue
+      }
+
+      const cmp = comparablePath(resolvedPath)
+      if (seen.has(cmp)) continue
+      if (cwdCmp && cmp === cwdCmp) continue
+      if (isProtectedSystemPath(resolvedPath, this.dshPaths)) continue
+      if (isSubPathOrEqual(this.dshPaths.sessionsDir, resolvedPath)) continue
+      if (isSubPathOrEqual(this.dshPaths.attachmentsRoot, resolvedPath)) continue
+
+      const st = await safeLstat(resolvedPath)
+      if (!st || st.isSymbolicLink()) continue
+
+      const kind = st.isDirectory() ? 'directory' : st.isFile() ? 'file' : undefined
+      if (!kind) continue
+
+      const sizeBytes = kind === 'file'
+        ? st.size
+        : (await computePathSize(resolvedPath, 500)).sizeBytes
+
+      const rel = cwd && isSubPathOrEqual(cwd, resolvedPath)
+        ? (relative(cwd, resolvedPath) || resolvedPath)
+        : resolvedPath
+
+      seen.set(cmp, {
+        path: resolvedPath,
+        relativePath: rel,
+        kind,
+        sizeBytes,
+        sourceTool: ref.sourceTool,
+      })
+    }
+
+    return [...seen.values()].sort((a, b) => a.relativePath.localeCompare(b.relativePath))
+  }
+
+  private async resolveWorkspaceCandidate(
+    familyIdSet: ReadonlySet<string>,
+    cwd: string | undefined,
+    allSnapshots: readonly MinimalSessionSnapshot[],
+    signal?: AbortSignal,
+  ): Promise<WorkspaceCandidate | undefined> {
+    if (!cwd) return undefined
+    const resolvedCwd = resolve(cwd)
+    if (isProtectedSystemPath(resolvedCwd, this.dshPaths)) return undefined
+
+    const cmpCwd = comparablePath(resolvedCwd)
+    const workspaces = this.deps.workspaceRegistry.list()
+    const matched = workspaces.find(ws => comparablePath(ws.path) === cmpCwd)
+    const defaultWorkspaceId = await this.readDefaultWorkspaceId()
+    const isDefaultWorkspace = matched !== undefined
+      ? (defaultWorkspaceId !== undefined ? matched.id === defaultWorkspaceId : matched.title === 'default-workspace')
+      : basename(resolvedCwd) === 'default-workspace'
+
+    // Count only independent user conversations sharing this workspace (exclude
+    // current session, its descendant subagents, and any other internal subagents).
+    const matchingOthers = allSnapshots
+      .filter(snap =>
+        !familyIdSet.has(snap.header.id)
+        && snap.header.origin !== 'subagent'
+        && snap.header.cwd
+        && comparablePath(snap.header.cwd) === cmpCwd,
+      )
+      .sort((a, b) => b.header.createdAt - a.header.createdAt)
+
+    const otherSessionCount = matchingOthers.length
+    const titleSet = new Set<string>()
+    for (const sample of matchingOthers) {
+      if (titleSet.size >= 3) break
+      const scan = await this.getCachedSessionScan(sample, signal)
+      if (scan.title) titleSet.add(scan.title)
+    }
+    const otherSessionSampleTitles = [...titleSet]
+
+    const st = await safeLstat(resolvedCwd)
+    const exists = st?.isDirectory() === true
+    const sizeEstimate = exists ? await computePathSize(resolvedCwd, 1500) : undefined
+
+    return {
+      path: resolvedCwd,
+      exists,
+      isDefaultWorkspace,
+      ...(matched ? { workspaceId: matched.id, workspaceTitle: matched.title } : {}),
+      otherSessionCount,
+      ...(otherSessionSampleTitles.length > 0 ? { otherSessionSampleTitles } : {}),
+      ...(sizeEstimate ? { approxSizeBytes: sizeEstimate.sizeBytes, truncatedSize: sizeEstimate.truncated } : {}),
+    }
+  }
+
+  private async readDefaultWorkspaceId(): Promise<string | undefined> {
+    try {
+      const raw = await readFile(join(this.dshPaths.storagesDir, 'workspace.json'), 'utf8')
+      const parsed = JSON.parse(raw) as { global?: { defaultWorkspaceId?: unknown } }
+      const id = parsed?.global?.defaultWorkspaceId
+      return typeof id === 'string' && id.length > 0 ? id : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  private async resolveActivity(sessionId: string): Promise<SessionActivitySummary> {
+    const kinds = new Set<string>()
+    if (this.deps.checkSessionActivity) {
+      try {
+        const items = await this.deps.checkSessionActivity(sessionId)
+        for (const item of items) {
+          if (item && typeof item.kind === 'string') kinds.add(item.kind)
+        }
+      } catch {
+        // Ignore activity listener error during inspection.
+      }
+    }
+    return {
+      active: kinds.size > 0,
+      kinds: [...kinds],
+    }
+  }
+}
+
+async function safeLstat(targetPath: string) {
+  try {
+    return await lstat(targetPath)
+  } catch {
+    return undefined
+  }
+}
+
+function extractTitle(events: readonly MinimalSessionEvent[], fallbackId: string): string {
+  let latestTitle: string | undefined
+  let firstUserSnippet: string | undefined
+
+  for (const event of events) {
+    const type = event.type
+    const data = event.data as Record<string, unknown> | null | undefined
+    if (!data || typeof data !== 'object') continue
+
+    if (type.includes('title') && typeof data['title'] === 'string' && data['title'].trim().length > 0) {
+      latestTitle = data['title'].trim()
+    }
+
+    if (firstUserSnippet === undefined && type === 'user/message') {
+      const text = extractTextFromUnknown(data)
+      if (text) {
+        const line = text.replace(/\s+/gu, ' ').trim()
+        if (line.length > 0) {
+          firstUserSnippet = line.length > 60 ? `${line.slice(0, 57)}...` : line
+        }
+      }
+    }
+  }
+
+  return latestTitle ?? firstUserSnippet ?? fallbackId
+}
+
+function extractTextFromUnknown(value: unknown, depth = 0): string | undefined {
+  if (depth > 5 || value === null || value === undefined) return undefined
+  if (typeof value === 'string') return value
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = extractTextFromUnknown(item, depth + 1)
+      if (found) return found
+    }
+    return undefined
+  }
+  if (typeof value === 'object') {
+    const obj = value as Record<string, unknown>
+    if (obj['type'] === 'text' && typeof obj['text'] === 'string') return obj['text']
+    if (typeof obj['text'] === 'string') return obj['text']
+    if (obj['content'] !== undefined) return extractTextFromUnknown(obj['content'], depth + 1)
+    if (obj['message'] !== undefined) return extractTextFromUnknown(obj['message'], depth + 1)
+  }
+  return undefined
+}
+
+export function extractAttachments(
+  events: readonly MinimalSessionEvent[],
+  isSubagent = false,
+): RawAttachmentRef[] {
+  const byId = new Map<string, RawAttachmentRef>()
+
+  function walk(node: unknown, source: AttachmentSource, depth: number): void {
+    if (depth > 10 || node === null || node === undefined) return
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, source, depth + 1)
+      return
+    }
+    if (typeof node !== 'object') return
+
+    const obj = node as Record<string, unknown>
+    const attachmentId = obj['attachmentId']
+    if (typeof attachmentId === 'string' && ATTACHMENT_ID_RE.test(attachmentId)) {
+      const isImage = typeof obj['mediaType'] === 'string'
+        || obj['type'] === 'image'
+        || obj['kind'] === 'image'
+        || typeof obj['width'] === 'number'
+      const kind: 'image' | 'file' = isImage ? 'image' : 'file'
+      const name = typeof obj['name'] === 'string' && obj['name'].length > 0 ? obj['name'] : undefined
+      const prev = byId.get(attachmentId)
+      const mergedSource: AttachmentSource = prev?.source === 'user' || source === 'user' ? 'user' : 'agent'
+      const mergedName = prev?.name ?? name
+      byId.set(attachmentId, {
+        id: attachmentId,
+        kind,
+        source: mergedSource,
+        ...(mergedName ? { name: mergedName } : {}),
+      })
+    }
+
+    for (const val of Object.values(obj)) {
+      if (val && typeof val === 'object') walk(val, source, depth + 1)
+    }
+  }
+
+  for (const event of events) {
+    const source: AttachmentSource = !isSubagent && event.type === 'user/message' ? 'user' : 'agent'
+    walk(event.data, source, 0)
+  }
+  return [...byId.values()]
+}
+
+function mergeRawAttachments(...lists: readonly (readonly RawAttachmentRef[])[]): RawAttachmentRef[] {
+  const byId = new Map<string, RawAttachmentRef>()
+  for (const list of lists) {
+    for (const item of list) {
+      const prev = byId.get(item.id)
+      if (!prev) {
+        byId.set(item.id, item)
+      } else {
+        const mergedSource: AttachmentSource = prev.source === 'user' || item.source === 'user' ? 'user' : 'agent'
+        const mergedName = prev.name ?? item.name
+        byId.set(item.id, {
+          id: item.id,
+          kind: prev.kind,
+          source: mergedSource,
+          ...(mergedName ? { name: mergedName } : {}),
+        })
+      }
+    }
+  }
+  return [...byId.values()]
+}
+
+export function extractArtifacts(events: readonly MinimalSessionEvent[]): RawArtifactRef[] {
+  const refs: RawArtifactRef[] = []
+
+  function tryCollectToolArgs(toolName: string, rawArgs: unknown): void {
+    if (!FILE_CREATION_TOOL_RE.test(toolName)) return
+    let argsObj: Record<string, unknown> | undefined
+    if (typeof rawArgs === 'string') {
+      try {
+        const parsed = JSON.parse(rawArgs) as unknown
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          argsObj = parsed as Record<string, unknown>
+        }
+      } catch {
+        return
+      }
+    } else if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+      argsObj = rawArgs as Record<string, unknown>
+    }
+    if (!argsObj) return
+
+    for (const key of PATH_ARG_KEYS) {
+      const value = argsObj[key]
+      if (typeof value === 'string' && value.trim().length > 0 && !value.includes('\0')) {
+        refs.push({ rawPath: value.trim(), sourceTool: toolName })
+      }
+    }
+  }
+
+  function walk(node: unknown, depth: number): void {
+    if (depth > 10 || node === null || node === undefined) return
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, depth + 1)
+      return
+    }
+    if (typeof node !== 'object') return
+
+    const obj = node as Record<string, unknown>
+
+    const toolName = typeof obj['name'] === 'string'
+      ? obj['name']
+      : typeof obj['toolName'] === 'string'
+        ? obj['toolName']
+        : typeof obj['function'] === 'object' && obj['function'] !== null && typeof (obj['function'] as Record<string, unknown>)['name'] === 'string'
+          ? String((obj['function'] as Record<string, unknown>)['name'])
+          : undefined
+
+    if (toolName) {
+      const fnObj = typeof obj['function'] === 'object' && obj['function'] !== null
+        ? (obj['function'] as Record<string, unknown>)
+        : undefined
+      const argsCandidate = obj['arguments'] ?? obj['input'] ?? obj['args'] ?? fnObj?.['arguments']
+      if (argsCandidate !== undefined) {
+        tryCollectToolArgs(toolName, argsCandidate)
+      }
+    }
+
+    for (const val of Object.values(obj)) {
+      if (val && typeof val === 'object') walk(val, depth + 1)
+    }
+  }
+
+  for (const event of events) {
+    walk(event.data, 0)
+  }
+  return refs
+}

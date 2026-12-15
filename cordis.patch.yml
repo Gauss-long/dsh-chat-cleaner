@@ -1,0 +1,5 @@
+# dsh-conversation-cleaner bundle patch: inserts this plugin into a profile's layer stack.
+- insert:
+    - id: conversation-cleaner
+      name: 'dsh-conversation-cleaner'
+      disabled: !!js "[...ctx.loader.entries()].some((e) => e.options.name === 'dsh-conversation-cleaner' && e.options.id !== 'conversation-cleaner' && !e.disabled)"
