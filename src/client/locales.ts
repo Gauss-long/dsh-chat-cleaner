@@ -1,7 +1,7 @@
 import zhDict from '../../locale/zh.json'
 import enDict from '../../locale/en.json'
 
-export const CLEANER_LOCALE_NS = 'conversation-cleaner'
+export const CLEANER_LOCALE_NS = 'chat-cleaner'
 
 export const CLEANER_LOCALE_DICTS: Record<'zh' | 'en', Record<string, string>> = {
   zh: zhDict,

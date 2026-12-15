@@ -12,7 +12,7 @@ import { openAuthorizedPath } from './host/opener.ts'
 import { comparablePath } from './host/path-safety.ts'
 import { pruneOrphanArchivedSessions } from './host/pruner.ts'
 
-export const name = 'dsh-conversation-cleaner'
+export const name = 'dsh-chat-cleaner'
 
 export const inject = [
   'webServer',
@@ -190,13 +190,13 @@ export function apply(ctx: Context, config?: CleanerConfig): void {
     },
     dshPaths,
   ).catch((error: unknown) => {
-    ctx.logger.warn('dsh-conversation-cleaner: startup orphan prune failed: %s', error)
+    ctx.logger.warn('dsh-chat-cleaner: startup orphan prune failed: %s', error)
   })
 
   ctx.effect(() => ctx.webServer.register({
     auth: 'anonymous',
     kind: 'prefix',
-    path: '/conversation-cleaner/api',
+    path: '/chat-cleaner/api',
     handler: async (req, res) => {
       const nodeReq = req as unknown as IncomingMessage
       const nodeRes = res as unknown as ServerResponse
@@ -211,8 +211,8 @@ export function apply(ctx: Context, config?: CleanerConfig): void {
       }
 
       const pathname = new URL(nodeReq.url ?? '/', 'http://dsh.internal').pathname
-      const method = pathname.startsWith('/conversation-cleaner/api/')
-        ? pathname.slice('/conversation-cleaner/api/'.length)
+      const method = pathname.startsWith('/chat-cleaner/api/')
+        ? pathname.slice('/chat-cleaner/api/'.length)
         : ''
 
       const controller = new AbortController()
@@ -317,5 +317,5 @@ export function apply(ctx: Context, config?: CleanerConfig): void {
         nodeRes.off('close', abort)
       }
     },
-  }), 'dsh-conversation-cleaner: HTTP API routes')
+  }), 'dsh-chat-cleaner: HTTP API routes')
 }

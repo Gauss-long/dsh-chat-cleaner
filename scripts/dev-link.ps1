@@ -9,8 +9,8 @@ $ErrorActionPreference = 'Stop'
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $ProfileDir = Join-Path $env:USERPROFILE ".dsh\profiles\$Profile"
 $PkgJsonPath = Join-Path $ProfileDir "package.json"
-$TargetLink = Join-Path $ProfileDir "node_modules\dsh-conversation-cleaner"
-$PluginName = "dsh-conversation-cleaner"
+$TargetLink = Join-Path $ProfileDir "node_modules\dsh-chat-cleaner"
+$PluginName = "dsh-chat-cleaner"
 
 if (-not (Test-Path $PkgJsonPath)) {
   throw "Profile package.json not found: $PkgJsonPath"

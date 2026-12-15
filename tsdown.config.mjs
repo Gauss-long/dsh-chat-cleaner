@@ -1,7 +1,7 @@
 import { defineConfig } from 'tsdown'
 
 const clientBanner = `window.__ModuleLoader__.load({
-  id: "dsh-conversation-cleaner",
+  id: "dsh-chat-cleaner",
   factory: (require) => {
     var module = { exports: {} };
     var exports = module.exports;

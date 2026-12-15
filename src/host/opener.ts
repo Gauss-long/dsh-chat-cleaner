@@ -69,7 +69,7 @@ async function readHeadBytes(filePath: string, length = 16): Promise<Buffer> {
 export async function resolvePreviewTarget(
   targetPath: string,
   displayName?: string,
-  previewRoot = join(tmpdir(), 'dsh-conversation-cleaner-preview'),
+  previewRoot = join(tmpdir(), 'dsh-chat-cleaner-preview'),
 ): Promise<string> {
   const abs = resolve(targetPath)
   const st = await lstat(abs)

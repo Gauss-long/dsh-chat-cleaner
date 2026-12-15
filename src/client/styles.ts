@@ -1,4 +1,4 @@
-const STYLE_ELEMENT_ID = 'dsh-conversation-cleaner-styles'
+const STYLE_ELEMENT_ID = 'dsh-chat-cleaner-styles'
 
 const CSS_TEXT = `
 .dsh-cc-modal {

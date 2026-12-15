@@ -3,5 +3,6 @@ lib/
 dist/
 coverage/
 *.log
+*.tgz
 .DS_Store
 Thumbs.db

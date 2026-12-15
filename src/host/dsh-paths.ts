@@ -24,7 +24,7 @@ export function resolveDshPaths(customDshHome?: string): DshPaths {
   const dshHome = resolve(rawHome)
   const attachmentsRoot = join(dshHome, 'attachments', 'v1')
   const storagesDir = join(dshHome, 'storages')
-  const cleanerStateDir = join(dshHome, 'conversation-cleaner')
+  const cleanerStateDir = join(dshHome, 'chat-cleaner')
   return {
     dshHome,
     sessionsDir: join(dshHome, 'sessions'),

@@ -14,7 +14,7 @@ describe('build artifacts', () => {
 
     const code = await readFile(clientPath, 'utf8')
     expect(code).toContain('window.__ModuleLoader__.load')
-    expect(code).toContain('id: "dsh-conversation-cleaner"')
+    expect(code).toContain('id: "dsh-chat-cleaner"')
 
     let loadedSpec: { id: string; factory: (req: (id: string) => unknown) => Record<string, unknown> } | undefined
     const sandbox = {
@@ -28,7 +28,7 @@ describe('build artifacts', () => {
     }
 
     vm.runInNewContext(code, sandbox)
-    expect(loadedSpec?.id).toBe('dsh-conversation-cleaner')
+    expect(loadedSpec?.id).toBe('dsh-chat-cleaner')
 
     const mockExports = loadedSpec!.factory((modId: string) => {
       if (modId === 'react') {
@@ -55,7 +55,7 @@ describe('build artifacts', () => {
       return {}
     })
 
-    expect(mockExports['name']).toBe('dsh-conversation-cleaner')
+    expect(mockExports['name']).toBe('dsh-chat-cleaner')
     expect(mockExports['inject']).toEqual(['slots', 'contextMenus', 'locale'])
     expect(typeof mockExports['apply']).toBe('function')
 
@@ -99,16 +99,16 @@ describe('build artifacts', () => {
     expect(slotInjections.map(s => s.target)).toEqual(['contextMenu.icon', 'shell.overlay'])
     expect((slotInjections[0]?.registered as { def: Record<string, unknown> }).def).toEqual({
       name: 'contextMenu.icon',
-      key: 'conversation-cleaner.trash',
+      key: 'chat-cleaner.trash',
     })
     expect((slotInjections[1]?.registered as { def: Record<string, unknown> }).def).toEqual({
       name: 'shell.overlay',
-      id: 'conversation-cleaner.delete-dialog',
+      id: 'chat-cleaner.delete-dialog',
     })
 
     expect(registeredMenus).toHaveLength(1)
     const menu = registeredMenus[0]!
-    expect(menu.id).toBe('conversation-cleaner.delete')
+    expect(menu.id).toBe('chat-cleaner.delete')
     expect(menu.target).toBe('session')
     expect(menu.order).toBe(700)
 
@@ -117,7 +117,7 @@ describe('build artifacts', () => {
     expect(resolvedItems[0]).toMatchObject({
       id: 'delete',
       label: '彻底删除会话...',
-      icon: { key: 'conversation-cleaner.trash' },
+      icon: { key: 'chat-cleaner.trash' },
       danger: true,
       afterContent: true,
     })
@@ -129,7 +129,7 @@ describe('build artifacts', () => {
       inject: unknown
       apply: unknown
     }
-    expect(hostMod.name).toBe('dsh-conversation-cleaner')
+    expect(hostMod.name).toBe('dsh-chat-cleaner')
     expect(hostMod.inject).toEqual([
       'webServer',
       'sessions',

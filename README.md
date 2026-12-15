@@ -1,4 +1,4 @@
-# dsh-conversation-cleaner
+# dsh-chat-cleaner
 
 [中文文档](./README_ZH.md)
 
@@ -22,15 +22,15 @@ A native [DeepSeek Harness (DSH)](https://github.com/deepseek-ai) plugin that ad
 ## Installation
 
 ### Via DSH Plugin Marketplace (`dshmarket`)
-Search for `dsh-conversation-cleaner` in **Settings → Plugin Market** and click **Install**.
+Search for `dsh-chat-cleaner` in **Settings → Plugin Market** and click **Install**.
 
 ### Via DSH CLI
 ```bash
 # From npm (after publishing)
-dsh plugin --profile desktop add dsh-conversation-cleaner
+dsh plugin --profile desktop add dsh-chat-cleaner
 
 # Or directly from GitHub
-dsh plugin --profile desktop add github:Gauss-long/dsh-conversation-cleaner
+dsh plugin --profile desktop add github:Gauss-long/dsh-chat-cleaner
 ```
 
 Restart DeepSeek Harness after installation.
@@ -55,7 +55,7 @@ Use the helper script to link your local build into your DSH desktop profile (`~
 
 ## Publishing to GitHub & Official/Community DSH Marketplace
 
-1. Push this repository to GitHub (`https://github.com/Gauss-long/dsh-conversation-cleaner`) and add the **`dsh-plugin`** repository topic.
+1. Push this repository to GitHub (`https://github.com/Gauss-long/dsh-chat-cleaner`) and add the **`dsh-plugin`** repository topic.
 2. Publish the package to npm (and optionally attach the prebuilt `.tgz` from `npm pack` to a GitHub Release for build-free installation):
    ```bash
    npm publish --access public

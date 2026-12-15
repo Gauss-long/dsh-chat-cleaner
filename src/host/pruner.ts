@@ -85,7 +85,7 @@ export async function pruneOrphanArchivedSessions(
         await deps.workspaceRegistry.unarchiveSession(sessionId)
         prunedCount += 1
       } catch (error) {
-        deps.logger?.warn('dsh-conversation-cleaner: failed to prune archived session %s: %s', sessionId, error)
+        deps.logger?.warn('dsh-chat-cleaner: failed to prune archived session %s: %s', sessionId, error)
         remaining.push(sessionId)
       }
     }

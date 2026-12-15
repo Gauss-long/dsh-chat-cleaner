@@ -78,7 +78,7 @@ export class SessionDeleter {
     try {
       await this.deps.sessionPersistence.flush()
     } catch (error) {
-      this.deps.logger?.warn('dsh-conversation-cleaner: flush before delete warning: %s', error)
+      this.deps.logger?.warn('dsh-chat-cleaner: flush before delete warning: %s', error)
     }
 
     const deleted: DeletedItemRecord[] = []
@@ -165,7 +165,7 @@ export class SessionDeleter {
         try {
           await this.deps.workspaceRegistry.delete(ws.workspaceId)
         } catch (error) {
-          this.deps.logger?.warn('dsh-conversation-cleaner: failed to remove workspace entry %s: %s', ws.workspaceId, error)
+          this.deps.logger?.warn('dsh-chat-cleaner: failed to remove workspace entry %s: %s', ws.workspaceId, error)
         }
       }
     }

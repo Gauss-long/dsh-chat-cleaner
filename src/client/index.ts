@@ -16,11 +16,11 @@ import {
 } from './locales.ts'
 import { ensureCleanerStyles, removeCleanerStyles } from './styles.ts'
 
-export const name = 'dsh-conversation-cleaner'
+export const name = 'dsh-chat-cleaner'
 
 export const inject = ['slots', 'contextMenus', 'locale'] as const
 
-const ICON_KEY = 'conversation-cleaner.trash'
+const ICON_KEY = 'chat-cleaner.trash'
 
 class DialogTargetStore {
   private current: DeleteDialogTarget | null = null
@@ -45,7 +45,7 @@ export function apply(ctx: ClientContext): void {
   ensureCleanerStyles()
   ctx.effect(() => () => {
     removeCleanerStyles()
-  }, 'dsh-conversation-cleaner: cleanup styles')
+  }, 'dsh-chat-cleaner: cleanup styles')
 
   const store = new DialogTargetStore()
 
@@ -60,7 +60,7 @@ export function apply(ctx: ClientContext): void {
   if (typeof localeRuntime.register === 'function') {
     ctx.effect(
       () => localeRuntime.register!(CLEANER_LOCALE_NS, CLEANER_LOCALE_DICTS),
-      'dsh-conversation-cleaner: register locale',
+      'dsh-chat-cleaner: register locale',
     )
   }
 
@@ -92,7 +92,7 @@ export function apply(ctx: ClientContext): void {
   // Add "Delete Conversation..." right below "Archive Conversation" (order 600).
   ctx.effect(
     () => ctx.contextMenus.register({
-      id: 'conversation-cleaner.delete',
+      id: 'chat-cleaner.delete',
       target: 'session',
       order: 700,
       observe: () => [ctx.locale],
@@ -110,7 +110,7 @@ export function apply(ctx: ClientContext): void {
         },
       }],
     }),
-    'dsh-conversation-cleaner: session context menu',
+    'dsh-chat-cleaner: session context menu',
   )
 
   const DeleteDialogOverlay = () => {
@@ -141,7 +141,7 @@ export function apply(ctx: ClientContext): void {
     slotsRuntime.register(
       {
         name: 'shell.overlay',
-        id: 'conversation-cleaner.delete-dialog',
+        id: 'chat-cleaner.delete-dialog',
       },
       DeleteDialogOverlay,
     ),

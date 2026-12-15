@@ -23,7 +23,7 @@ interface ApiEnvelope<T> {
 }
 
 async function postCleanerApi<T>(method: string, payload: unknown, signal?: AbortSignal): Promise<T> {
-  const response = await fetch(`/conversation-cleaner/api/${method}`, {
+  const response = await fetch(`/chat-cleaner/api/${method}`, {
     method: 'POST',
     credentials: 'same-origin',
     headers: {

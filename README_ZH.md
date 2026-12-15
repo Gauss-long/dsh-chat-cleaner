@@ -1,4 +1,4 @@
-# dsh-conversation-cleaner
+# dsh-chat-cleaner
 
 [English README](./README.md)
 
@@ -22,15 +22,15 @@
 ## 安装方式
 
 ### 通过 DSH 插件市场（Plugin Market）
-在 DeepSeek Harness 客户端进入 **插件市场**，搜索 `dsh-conversation-cleaner` 一键安装并重启客户端。
+在 DeepSeek Harness 客户端进入 **插件市场**，搜索 `dsh-chat-cleaner` 一键安装并重启客户端。
 
 ### 通过命令行（CLI）
 ```bash
 # 从 npm 安装（发布后）
-dsh plugin --profile desktop add dsh-conversation-cleaner
+dsh plugin --profile desktop add dsh-chat-cleaner
 
 # 或直接从 GitHub 仓库安装
-dsh plugin --profile desktop add github:Gauss-long/dsh-conversation-cleaner
+dsh plugin --profile desktop add github:Gauss-long/dsh-chat-cleaner
 ```
 
 ## 本地开发与构建
@@ -54,7 +54,7 @@ npm run check   # 类型检查 + 打包构建 + 运行测试
 
 ## 发布到 GitHub 与官方/社区插件市场
 
-1. 将本仓库推送到 GitHub（`https://github.com/Gauss-long/dsh-conversation-cleaner`），并在仓库设置中添加 Topic 标签 **`dsh-plugin`**。
+1. 将本仓库推送到 GitHub（`https://github.com/Gauss-long/dsh-chat-cleaner`），并在仓库设置中添加 Topic 标签 **`dsh-plugin`**。
 2. 发布到 npm 公共仓库（并建议在 GitHub Release 上传 `npm pack` 生成的 `.tgz` 预构建包，便于桌面端免构建一键安装）：
    ```bash
    npm publish --access public

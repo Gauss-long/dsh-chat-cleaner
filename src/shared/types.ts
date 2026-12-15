@@ -1,6 +1,6 @@
 /**
  * Shared request/response contracts between the Host HTTP API
- * (`/conversation-cleaner/api/*`) and the DSH Web client overlay.
+ * (`/chat-cleaner/api/*`) and the DSH Web client overlay.
  */
 
 export type DeletionMode = 'trash' | 'permanent'

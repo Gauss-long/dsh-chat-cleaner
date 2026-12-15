@@ -1,5 +1,5 @@
 {
-  "name": "dsh-conversation-cleaner",
+  "name": "dsh-chat-cleaner",
   "version": "0.1.0",
   "description": "DeepSeek Harness (DSH) plugin to permanently delete conversations (moving beyond archive-only) with selective cleanup of uploaded attachments, generated files/folders, and bound workspaces.",
   "type": "module",
@@ -9,13 +9,13 @@
     "email": "869150368@qq.com",
     "url": "https://github.com/Gauss-long"
   },
-  "homepage": "https://github.com/Gauss-long/dsh-conversation-cleaner#readme",
+  "homepage": "https://github.com/Gauss-long/dsh-chat-cleaner#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Gauss-long/dsh-conversation-cleaner.git"
+    "url": "git+https://github.com/Gauss-long/dsh-chat-cleaner.git"
   },
   "bugs": {
-    "url": "https://github.com/Gauss-long/dsh-conversation-cleaner/issues"
+    "url": "https://github.com/Gauss-long/dsh-chat-cleaner/issues"
   },
   "icon": "./assets/logo.svg",
   "keywords": [
