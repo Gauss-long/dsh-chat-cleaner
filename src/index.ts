@@ -182,9 +182,22 @@ export function apply(ctx: Context, config?: CleanerConfig): void {
     return targets
   }
 
+  // Low-priority background warm-up of the persistent session scan cache so the
+  // first modal open after startup is snappy even for large histories.
+  const warmupController = new AbortController()
+  const warmupTimer = setTimeout(() => {
+    void inspector.warmSessionCache(warmupController.signal).catch((error: unknown) => {
+      if (warmupController.signal.aborted) return
+      ctx.logger.warn('dsh-chat-cleaner: scan cache warm-up failed: %s', error)
+    })
+  }, 2500)
+  warmupTimer.unref?.()
+
   ctx.effect(() => () => {
+    clearTimeout(warmupTimer)
+    warmupController.abort()
     disposeTrashWorker()
-  }, 'dsh-chat-cleaner: dispose trash worker')
+  }, 'dsh-chat-cleaner: dispose trash worker and scan warm-up')
 
   // Prune orphan archivedSessionIds left by deletions in previous app runs.
   void pruneOrphanArchivedSessions(

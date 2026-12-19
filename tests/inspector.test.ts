@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -262,5 +263,265 @@ describe('SessionInspector', () => {
     expect(result?.attachments).toEqual([])
     expect(result?.artifacts).toEqual([])
     expect(result?.workspace).toBeUndefined()
+  })
+
+  it('skips scanning unrelated historical sessions when the target conversation has no attachments', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-cc-zero-att-'))
+    tempRoots.push(root)
+
+    const dshPaths = resolveDshPaths(join(root, '.dsh'))
+    const s1Dir = join(dshPaths.sessionsDir, 'bucket', 'target-no-att')
+    const s2Dir = join(dshPaths.sessionsDir, 'bucket', 'other-heavy')
+    await mkdir(s1Dir, { recursive: true })
+    await mkdir(s2Dir, { recursive: true })
+    const s1Log = join(s1Dir, 'session.jsonl')
+    const s2Log = join(s2Dir, 'session.jsonl')
+    await writeFile(s1Log, '{"type":"header"}\n', 'utf8')
+    await writeFile(s2Log, '{"type":"header"}\n', 'utf8')
+
+    const openedIds: string[] = []
+    const records = new Map<string, { snapshot: MinimalSessionSnapshot; events: MinimalSessionEvent[] }>([
+      [
+        'target-no-att',
+        {
+          snapshot: {
+            header: { id: 'target-no-att', createdAt: 1700000000000 },
+            revision: 'rev-1',
+            location: { kind: 'jsonl', path: s1Log },
+          },
+          events: [{ type: 'session/title', data: { title: 'No Attachments' } }],
+        },
+      ],
+      [
+        'other-heavy',
+        {
+          snapshot: {
+            header: { id: 'other-heavy', createdAt: 1700000001000 },
+            revision: 'rev-other',
+            location: { kind: 'jsonl', path: s2Log },
+          },
+          events: [{ type: 'session/title', data: { title: 'Unrelated Session' } }],
+        },
+      ],
+    ])
+
+    const basePersistence = makeMockPersistence(records)
+    const inspector = new SessionInspector(
+      {
+        sessionPersistence: {
+          ...basePersistence,
+          async open(id: string) {
+            openedIds.push(id)
+            return await basePersistence.open(id)
+          },
+        },
+        workspaceRegistry: { list: () => [] },
+      },
+      dshPaths,
+    )
+
+    const result = await inspector.inspect('target-no-att')
+    expect(result?.attachments).toEqual([])
+    expect(openedIds).toEqual(['target-no-att'])
+  })
+
+  it('persists scan-cache.json across instances and only re-scans sessions whose revision changed', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-cc-disk-cache-'))
+    tempRoots.push(root)
+
+    const dshPaths = resolveDshPaths(join(root, '.dsh'))
+    const s1Dir = join(dshPaths.sessionsDir, 'bucket', 's1')
+    const s2Dir = join(dshPaths.sessionsDir, 'bucket', 's2')
+    const s3Dir = join(dshPaths.sessionsDir, 'bucket', 's3')
+    await Promise.all([
+      mkdir(s1Dir, { recursive: true }),
+      mkdir(s2Dir, { recursive: true }),
+      mkdir(s3Dir, { recursive: true }),
+    ])
+    const s1Log = join(s1Dir, 'session.jsonl')
+    const s2Log = join(s2Dir, 'session.jsonl')
+    const s3Log = join(s3Dir, 'session.jsonl')
+    await Promise.all([
+      writeFile(s1Log, '{"type":"header"}\n', 'utf8'),
+      writeFile(s2Log, '{"type":"header"}\n', 'utf8'),
+      writeFile(s3Log, '{"type":"header"}\n', 'utf8'),
+    ])
+
+    const sharedHex = 'e'.repeat(64)
+    const sharedId = `sha256:${sharedHex}`
+    await mkdir(join(dshPaths.attachmentImagesDir, 'ee'), { recursive: true })
+    await writeFile(join(dshPaths.attachmentImagesDir, 'ee', sharedHex), Buffer.from('img'))
+
+    const records = new Map<string, { snapshot: MinimalSessionSnapshot; events: MinimalSessionEvent[] }>([
+      [
+        's1',
+        {
+          snapshot: {
+            header: { id: 's1', createdAt: 1700000000000 },
+            revision: 'r1',
+            location: { kind: 'jsonl', path: s1Log },
+          },
+          events: [
+            { type: 'session/title', data: { title: 'Target' } },
+            { type: 'user/message', data: { content: [{ type: 'image', attachmentId: sharedId, mediaType: 'image/png', name: 'a.png' }] } },
+          ],
+        },
+      ],
+      [
+        's2',
+        {
+          snapshot: {
+            header: { id: 's2', createdAt: 1700000001000 },
+            revision: 'r2',
+            location: { kind: 'jsonl', path: s2Log },
+          },
+          events: [
+            { type: 'session/title', data: { title: 'Other Shared' } },
+            { type: 'user/message', data: { content: [{ type: 'image', attachmentId: sharedId, mediaType: 'image/png', name: 'a.png' }] } },
+          ],
+        },
+      ],
+      [
+        's3',
+        {
+          snapshot: {
+            header: { id: 's3', createdAt: 1700000002000 },
+            revision: 'r3',
+            location: { kind: 'jsonl', path: s3Log },
+          },
+          events: [{ type: 'session/title', data: { title: 'Other Clean' } }],
+        },
+      ],
+    ])
+
+    const makeTrackingInspector = (opened: string[]) => {
+      const base = makeMockPersistence(records)
+      return new SessionInspector(
+        {
+          sessionPersistence: {
+            ...base,
+            async open(id: string) {
+              opened.push(id)
+              return await base.open(id)
+            },
+          },
+          workspaceRegistry: { list: () => [] },
+        },
+        dshPaths,
+      )
+    }
+
+    // First instance scans s1, s2, s3 and persists scan-cache.json.
+    const opened1: string[] = []
+    const inspector1 = makeTrackingInspector(opened1)
+    const res1 = await inspector1.inspect('s1')
+    expect(res1?.attachments[0]?.sharedCount).toBe(1)
+    expect(res1?.attachments[0]?.sharedSessionTitles).toEqual(['Other Shared'])
+    expect(opened1.sort()).toEqual(['s1', 's2', 's3'])
+    expect(existsSync(dshPaths.scanCacheFile)).toBe(true)
+
+    // Brand-new instance loads scan-cache.json and skips opening unchanged s2 & s3.
+    const opened2: string[] = []
+    const inspector2 = makeTrackingInspector(opened2)
+    const res2 = await inspector2.inspect('s1')
+    expect(res2?.attachments[0]?.sharedCount).toBe(1)
+    expect(res2?.attachments[0]?.sharedSessionTitles).toEqual(['Other Shared'])
+    expect(opened2).toEqual(['s1'])
+
+    // Bump s3's revision to add the shared attachment: only s1 and s3 should be opened.
+    records.set('s3', {
+      snapshot: {
+        header: { id: 's3', createdAt: 1700000002000 },
+        revision: 'r3-updated',
+        location: { kind: 'jsonl', path: s3Log },
+      },
+      events: [
+        { type: 'session/title', data: { title: 'Other Now Shared' } },
+        { type: 'user/message', data: { content: [{ type: 'image', attachmentId: sharedId, mediaType: 'image/png', name: 'a.png' }] } },
+      ],
+    })
+    const opened3: string[] = []
+    const inspector3 = makeTrackingInspector(opened3)
+    const res3 = await inspector3.inspect('s1')
+    expect(res3?.attachments[0]?.sharedCount).toBe(2)
+    expect([...(res3?.attachments[0]?.sharedSessionTitles ?? [])].sort()).toEqual(['Other Now Shared', 'Other Shared'])
+    expect(opened3.sort()).toEqual(['s1', 's3'])
+  })
+
+  it('warmSessionCache pre-populates scan-cache.json so subsequent inspect skips other sessions', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-cc-warm-cache-'))
+    tempRoots.push(root)
+
+    const dshPaths = resolveDshPaths(join(root, '.dsh'))
+    const s1Dir = join(dshPaths.sessionsDir, 'bucket', 'w1')
+    const s2Dir = join(dshPaths.sessionsDir, 'bucket', 'w2')
+    await mkdir(s1Dir, { recursive: true })
+    await mkdir(s2Dir, { recursive: true })
+    const s1Log = join(s1Dir, 'session.jsonl')
+    const s2Log = join(s2Dir, 'session.jsonl')
+    await writeFile(s1Log, '{"type":"header"}\n', 'utf8')
+    await writeFile(s2Log, '{"type":"header"}\n', 'utf8')
+
+    const imgHex = 'f'.repeat(64)
+    const imgId = `sha256:${imgHex}`
+    await mkdir(join(dshPaths.attachmentImagesDir, 'ff'), { recursive: true })
+    await writeFile(join(dshPaths.attachmentImagesDir, 'ff', imgHex), Buffer.from('img'))
+
+    const records = new Map<string, { snapshot: MinimalSessionSnapshot; events: MinimalSessionEvent[] }>([
+      [
+        'w1',
+        {
+          snapshot: {
+            header: { id: 'w1', createdAt: 1700000000000 },
+            revision: 'rw1',
+            location: { kind: 'jsonl', path: s1Log },
+          },
+          events: [
+            { type: 'session/title', data: { title: 'Warm Target' } },
+            { type: 'user/message', data: { content: [{ type: 'image', attachmentId: imgId, mediaType: 'image/png', name: 'w.png' }] } },
+          ],
+        },
+      ],
+      [
+        'w2',
+        {
+          snapshot: {
+            header: { id: 'w2', createdAt: 1700000001000 },
+            revision: 'rw2',
+            location: { kind: 'jsonl', path: s2Log },
+          },
+          events: [
+            { type: 'session/title', data: { title: 'Warm Peer' } },
+            { type: 'user/message', data: { content: [{ type: 'image', attachmentId: imgId, mediaType: 'image/png', name: 'w.png' }] } },
+          ],
+        },
+      ],
+    ])
+
+    const openedDuringInspect: string[] = []
+    const base = makeMockPersistence(records)
+    let tracking = false
+    const inspector = new SessionInspector(
+      {
+        sessionPersistence: {
+          ...base,
+          async open(id: string) {
+            if (tracking) openedDuringInspect.push(id)
+            return await base.open(id)
+          },
+        },
+        workspaceRegistry: { list: () => [] },
+      },
+      dshPaths,
+    )
+
+    await inspector.warmSessionCache()
+    expect(existsSync(dshPaths.scanCacheFile)).toBe(true)
+
+    tracking = true
+    const result = await inspector.inspect('w1')
+    expect(result?.attachments[0]?.sharedCount).toBe(1)
+    expect(result?.attachments[0]?.sharedSessionTitles).toEqual(['Warm Peer'])
+    expect(openedDuringInspect).toEqual(['w1'])
   })
 })

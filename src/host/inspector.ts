@@ -1,4 +1,4 @@
-import { lstat, readdir, readFile } from 'node:fs/promises'
+import { lstat, mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import type {
   ArtifactCandidate,
@@ -160,11 +160,45 @@ interface InspectionCacheEntry {
   readonly result: InspectSessionResponse
 }
 
+interface PersistedScanCacheEntry {
+  readonly revision: string
+  readonly title: string
+  readonly attachmentIds: readonly string[]
+}
+
+interface PersistedScanCache {
+  readonly version: 1
+  readonly entries: Record<string, PersistedScanCacheEntry>
+}
+
 const INSPECTION_CACHE_TTL_MS = 60_000
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return []
+  const results = new Array<R>(items.length)
+  let cursor = 0
+  const worker = async (): Promise<void> => {
+    while (cursor < items.length) {
+      const idx = cursor++
+      results[idx] = await fn(items[idx]!, idx)
+    }
+  }
+  const workerCount = Math.min(Math.max(1, concurrency), items.length)
+  await Promise.all(Array.from({ length: workerCount }, () => worker()))
+  return results
+}
 
 export class SessionInspector {
   private readonly sessionCache = new Map<string, SessionScanCacheEntry>()
   private readonly inspectionCache = new Map<string, InspectionCacheEntry>()
+  private readonly inFlightScans = new Map<string, Promise<SessionScanCacheEntry>>()
+  private scanCacheLoadPromise?: Promise<void>
+  private scanCacheDirty = false
+  private persistChain: Promise<void> = Promise.resolve()
 
   constructor(
     private readonly deps: InspectorDeps,
@@ -174,8 +208,142 @@ export class SessionInspector {
   invalidate(sessionIds: readonly string[]): void {
     // Clearing all cached inspections guarantees shared attachment/workspace counts stay accurate.
     this.inspectionCache.clear()
+    let removed = false
     for (const id of sessionIds) {
-      this.sessionCache.delete(id)
+      if (this.sessionCache.delete(id)) {
+        removed = true
+      }
+    }
+    if (removed) {
+      this.scanCacheDirty = true
+      void this.persistScanCacheIfDirty()
+    }
+  }
+
+  private ensureScanCacheLoaded(): Promise<void> {
+    if (!this.scanCacheLoadPromise) {
+      this.scanCacheLoadPromise = (async () => {
+        try {
+          const raw = await readFile(this.dshPaths.scanCacheFile, 'utf8')
+          const parsed = JSON.parse(raw) as Partial<PersistedScanCache> | null
+          if (!parsed || parsed.version !== 1 || !parsed.entries || typeof parsed.entries !== 'object') {
+            return
+          }
+          for (const [id, entry] of Object.entries(parsed.entries)) {
+            if (this.sessionCache.has(id)) continue
+            if (!entry || typeof entry !== 'object') continue
+            if (typeof entry.revision !== 'string' || typeof entry.title !== 'string') continue
+            if (!Array.isArray(entry.attachmentIds)) continue
+            const ids = new Set(entry.attachmentIds.filter((v): v is string => typeof v === 'string'))
+            this.sessionCache.set(id, {
+              revision: entry.revision,
+              title: entry.title,
+              attachmentIds: ids,
+            })
+          }
+        } catch {
+          // Missing or corrupt cache file starts fresh cleanly.
+        }
+      })()
+    }
+    return this.scanCacheLoadPromise
+  }
+
+  private cacheSessionEntry(sessionId: string, entry: SessionScanCacheEntry): void {
+    const prev = this.sessionCache.get(sessionId)
+    if (
+      prev
+      && prev.revision === entry.revision
+      && prev.title === entry.title
+      && prev.attachmentIds.size === entry.attachmentIds.size
+    ) {
+      let same = true
+      for (const id of entry.attachmentIds) {
+        if (!prev.attachmentIds.has(id)) {
+          same = false
+          break
+        }
+      }
+      if (same) return
+    }
+    this.sessionCache.set(sessionId, entry)
+    this.scanCacheDirty = true
+  }
+
+  private persistScanCacheIfDirty(): Promise<void> {
+    if (!this.scanCacheDirty) return this.persistChain
+    this.scanCacheDirty = false
+
+    const entries: Record<string, PersistedScanCacheEntry> = {}
+    for (const [id, entry] of this.sessionCache.entries()) {
+      entries[id] = {
+        revision: entry.revision,
+        title: entry.title,
+        attachmentIds: [...entry.attachmentIds],
+      }
+    }
+    const payload = JSON.stringify({ version: 1, entries } satisfies PersistedScanCache)
+    const filePath = this.dshPaths.scanCacheFile
+
+    this.persistChain = this.persistChain
+      .then(async () => {
+        await mkdir(dirname(filePath), { recursive: true })
+        await writeFile(filePath, payload, 'utf8')
+      })
+      .catch(() => {
+        // Cache persistence is best-effort and must never fail inspection.
+      })
+
+    return this.persistChain
+  }
+
+  /**
+   * Low-priority background warm-up of the persistent per-session scan cache.
+   * Safe to abort at any time; completed entries are still flushed to disk.
+   */
+  async warmSessionCache(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted()
+    await this.ensureScanCacheLoaded()
+    signal?.throwIfAborted()
+
+    let allSnapshots: readonly MinimalSessionSnapshot[]
+    try {
+      allSnapshots = await this.deps.sessionPersistence.list({ signal })
+    } catch {
+      return
+    }
+
+    const activeIds = new Set(allSnapshots.map(s => s.header.id))
+    for (const cachedId of this.sessionCache.keys()) {
+      if (!activeIds.has(cachedId)) {
+        this.sessionCache.delete(cachedId)
+        this.scanCacheDirty = true
+      }
+    }
+
+    const pending = allSnapshots.filter((snap) => {
+      const cached = this.sessionCache.get(snap.header.id)
+      return !cached || cached.revision !== snap.revision
+    })
+
+    try {
+      const concurrency = 3
+      let cursor = 0
+      const worker = async (): Promise<void> => {
+        while (cursor < pending.length) {
+          if (signal?.aborted) return
+          const snap = pending[cursor++]
+          if (!snap) continue
+          try {
+            await this.getCachedSessionScan(snap, signal)
+          } catch {
+            if (signal?.aborted) return
+          }
+        }
+      }
+      await Promise.all(Array.from({ length: Math.min(concurrency, pending.length) }, () => worker()))
+    } finally {
+      await this.persistScanCacheIfDirty()
     }
   }
 
@@ -212,12 +380,10 @@ export class SessionInspector {
     const snapshot = await this.deps.sessionPersistence.stat(sessionId, { signal })
     if (snapshot === undefined) return undefined
 
-    let allSnapshots: readonly MinimalSessionSnapshot[] = []
-    try {
-      allSnapshots = await this.deps.sessionPersistence.list({ signal })
-    } catch {
-      allSnapshots = [snapshot]
-    }
+    const [, allSnapshots] = await Promise.all([
+      this.ensureScanCacheLoaded(),
+      this.deps.sessionPersistence.list({ signal }).catch(() => [snapshot]),
+    ])
 
     const subagentSnapshots = collectDescendantSubagents(sessionId, allSnapshots)
     const subagentSessionIds = subagentSnapshots.map(s => s.header.id)
@@ -268,15 +434,35 @@ export class SessionInspector {
     const projCacheSizeBytes = projCacheSizes.reduce((sum, n) => sum + n, 0)
 
     const title = extractTitle(mainEvents, sessionId)
-    const rawAttachments = mergeRawAttachments(
-      extractAttachments(mainEvents, false),
-      ...subagentEventLists.map(evList => extractAttachments(evList, true)),
-    )
+    const mainRawAttachments = extractAttachments(mainEvents, false)
+    const subRawAttachmentsList = subagentEventLists.map(evList => extractAttachments(evList, true))
+    const rawAttachments = mergeRawAttachments(mainRawAttachments, ...subRawAttachmentsList)
     const rawArtifacts = extractArtifacts(allEvents)
 
+    // Populate the persistent scan cache with the sessions we just parsed.
+    this.cacheSessionEntry(sessionId, {
+      revision: snapshot.revision,
+      title,
+      attachmentIds: new Set(mainRawAttachments.map(ref => ref.id)),
+    })
+    for (let i = 0; i < subagentSnapshots.length; i += 1) {
+      const subSnap = subagentSnapshots[i]!
+      const subEvents = subagentEventLists[i] ?? []
+      const subRawAttachments = subRawAttachmentsList[i] ?? []
+      this.cacheSessionEntry(subSnap.header.id, {
+        revision: subSnap.revision,
+        title: extractTitle(subEvents, subSnap.header.id),
+        attachmentIds: new Set(subRawAttachments.map(ref => ref.id)),
+      })
+    }
+
+    const targetAttachmentIds = new Set(rawAttachments.map(ref => ref.id))
+
     const [attachments, artifacts, workspace, activity] = await Promise.all([
-      this.buildOtherSessionAttachmentUsage(familyIdSet, allSnapshots, signal)
-        .then(usageMap => this.resolveAttachments(rawAttachments, usageMap)),
+      rawAttachments.length === 0
+        ? Promise.resolve<AttachmentCandidate[]>([])
+        : this.buildOtherSessionAttachmentUsage(familyIdSet, allSnapshots, targetAttachmentIds, signal)
+            .then(usageMap => this.resolveAttachments(rawAttachments, usageMap)),
       this.resolveArtifacts(rawArtifacts, cwd),
       this.resolveWorkspaceCandidate(
         familyIdSet,
@@ -287,6 +473,8 @@ export class SessionInspector {
       ),
       this.resolveActivity(sessionId),
     ])
+
+    await this.persistScanCacheIfDirty()
 
     const result: InspectSessionResponse = {
       sessionId,
@@ -388,37 +576,60 @@ export class SessionInspector {
       return cached
     }
 
-    const attachmentIds = new Set<string>()
-    let title = snap.header.id
-    try {
-      const events = await this.readAllEvents(snap.header.id, signal)
-      title = extractTitle(events, snap.header.id)
-      for (const ref of extractAttachments(events)) {
-        attachmentIds.add(ref.id)
-      }
-    } catch {
-      // Skip unreadable historical sessions cleanly.
+    const flightKey = `${snap.header.id}:${snap.revision}`
+    const existingFlight = this.inFlightScans.get(flightKey)
+    if (existingFlight) {
+      return await existingFlight
     }
 
-    const entry: SessionScanCacheEntry = {
-      revision: snap.revision,
-      title,
-      attachmentIds,
+    const scanPromise = (async (): Promise<SessionScanCacheEntry> => {
+      const attachmentIds = new Set<string>()
+      let title = snap.header.id
+      try {
+        const events = await this.readAllEvents(snap.header.id, signal)
+        title = extractTitle(events, snap.header.id)
+        for (const ref of extractAttachments(events)) {
+          attachmentIds.add(ref.id)
+        }
+      } catch (error) {
+        if (signal?.aborted) {
+          throw error
+        }
+        // Skip unreadable historical sessions cleanly.
+      }
+
+      const entry: SessionScanCacheEntry = {
+        revision: snap.revision,
+        title,
+        attachmentIds,
+      }
+      this.cacheSessionEntry(snap.header.id, entry)
+      return entry
+    })()
+
+    this.inFlightScans.set(flightKey, scanPromise)
+    try {
+      return await scanPromise
+    } finally {
+      this.inFlightScans.delete(flightKey)
     }
-    this.sessionCache.set(snap.header.id, entry)
-    return entry
   }
 
   private async buildOtherSessionAttachmentUsage(
     familyIdSet: ReadonlySet<string>,
     allSnapshots: readonly MinimalSessionSnapshot[],
+    targetAttachmentIds: ReadonlySet<string>,
     signal?: AbortSignal,
   ): Promise<Map<string, { count: number; titles: string[] }>> {
     const usage = new Map<string, { count: number; titles: string[] }>()
+    if (targetAttachmentIds.size === 0) return usage
 
     const activeIds = new Set(allSnapshots.map(s => s.header.id))
     for (const cachedId of this.sessionCache.keys()) {
-      if (!activeIds.has(cachedId)) this.sessionCache.delete(cachedId)
+      if (!activeIds.has(cachedId)) {
+        this.sessionCache.delete(cachedId)
+        this.scanCacheDirty = true
+      }
     }
 
     // Group attachments by root user conversation (subagents roll up into their
@@ -465,16 +676,27 @@ export class SessionInspector {
         const snap = pending[cursor++]
         if (!snap) continue
         const scan = await this.getCachedSessionScan(snap, signal)
+        const matchedIds: string[] = []
+        for (const id of scan.attachmentIds) {
+          if (targetAttachmentIds.has(id)) {
+            matchedIds.push(id)
+          }
+        }
+        if (matchedIds.length === 0) continue
+
         const root = rootBySessionId.get(snap.header.id) ?? snap
         let rootEntry = rootAttachmentSets.get(root.header.id)
         if (!rootEntry) {
           const rootScan = root.header.id === snap.header.id
             ? scan
             : await this.getCachedSessionScan(root, signal)
-          rootEntry = { title: rootScan.title, ids: new Set<string>() }
-          rootAttachmentSets.set(root.header.id, rootEntry)
+          rootEntry = rootAttachmentSets.get(root.header.id)
+          if (!rootEntry) {
+            rootEntry = { title: rootScan.title, ids: new Set<string>() }
+            rootAttachmentSets.set(root.header.id, rootEntry)
+          }
         }
-        for (const id of scan.attachmentIds) {
+        for (const id of matchedIds) {
           rootEntry.ids.add(id)
         }
       }
@@ -604,8 +826,9 @@ export class SessionInspector {
     rawRefs: readonly RawArtifactRef[],
     cwd?: string,
   ): Promise<ArtifactCandidate[]> {
-    const seen = new Map<string, ArtifactCandidate>()
     const cwdCmp = cwd ? comparablePath(cwd) : undefined
+    const seenPaths = new Set<string>()
+    const candidates: Array<{ resolvedPath: string; sourceTool: string }> = []
 
     for (const ref of rawRefs) {
       let resolvedPath: string
@@ -618,17 +841,22 @@ export class SessionInspector {
       }
 
       const cmp = comparablePath(resolvedPath)
-      if (seen.has(cmp)) continue
+      if (seenPaths.has(cmp)) continue
+      seenPaths.add(cmp)
       if (cwdCmp && cmp === cwdCmp) continue
       if (isProtectedSystemPath(resolvedPath, this.dshPaths)) continue
       if (isSubPathOrEqual(this.dshPaths.sessionsDir, resolvedPath)) continue
       if (isSubPathOrEqual(this.dshPaths.attachmentsRoot, resolvedPath)) continue
 
+      candidates.push({ resolvedPath, sourceTool: ref.sourceTool })
+    }
+
+    const resolved = await mapWithConcurrency(candidates, 8, async ({ resolvedPath, sourceTool }): Promise<ArtifactCandidate | undefined> => {
       const st = await safeLstat(resolvedPath)
-      if (!st || st.isSymbolicLink()) continue
+      if (!st || st.isSymbolicLink()) return undefined
 
       const kind = st.isDirectory() ? 'directory' : st.isFile() ? 'file' : undefined
-      if (!kind) continue
+      if (!kind) return undefined
 
       const sizeBytes = kind === 'file'
         ? st.size
@@ -638,16 +866,18 @@ export class SessionInspector {
         ? (relative(cwd, resolvedPath) || resolvedPath)
         : resolvedPath
 
-      seen.set(cmp, {
+      return {
         path: resolvedPath,
         relativePath: rel,
         kind,
         sizeBytes,
-        sourceTool: ref.sourceTool,
-      })
-    }
+        sourceTool,
+      }
+    })
 
-    return [...seen.values()].sort((a, b) => a.relativePath.localeCompare(b.relativePath))
+    return resolved
+      .filter((item): item is ArtifactCandidate => item !== undefined)
+      .sort((a, b) => a.relativePath.localeCompare(b.relativePath))
   }
 
   private async resolveWorkspaceCandidate(
@@ -681,10 +911,12 @@ export class SessionInspector {
       .sort((a, b) => b.header.createdAt - a.header.createdAt)
 
     const otherSessionCount = matchingOthers.length
+    const sampleScans = await Promise.all(
+      matchingOthers.slice(0, 6).map(sample => this.getCachedSessionScan(sample, signal)),
+    )
     const titleSet = new Set<string>()
-    for (const sample of matchingOthers) {
+    for (const scan of sampleScans) {
       if (titleSet.size >= 3) break
-      const scan = await this.getCachedSessionScan(sample, signal)
       if (scan.title) titleSet.add(scan.title)
     }
     const otherSessionSampleTitles = [...titleSet]

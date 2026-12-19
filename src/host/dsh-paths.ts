@@ -14,6 +14,7 @@ export interface DshPaths {
   readonly attachmentCacheDir: string
   readonly cleanerStateDir: string
   readonly prunedSessionsFile: string
+  readonly scanCacheFile: string
 }
 
 /**
@@ -37,5 +38,6 @@ export function resolveDshPaths(customDshHome?: string): DshPaths {
     attachmentCacheDir: join(dshHome, 'cache', 'attachments'),
     cleanerStateDir,
     prunedSessionsFile: join(cleanerStateDir, 'pruned-sessions.json'),
+    scanCacheFile: join(cleanerStateDir, 'scan-cache.json'),
   }
 }
