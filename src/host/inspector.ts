@@ -150,15 +150,64 @@ export function collectDescendantSubagents(
   return descendants
 }
 
+export interface InspectOptions {
+  readonly skipWorkspaceSize?: boolean
+}
+
+interface InspectionCacheEntry {
+  readonly expiresAt: number
+  readonly revision: string
+  readonly result: InspectSessionResponse
+}
+
+const INSPECTION_CACHE_TTL_MS = 60_000
+
 export class SessionInspector {
   private readonly sessionCache = new Map<string, SessionScanCacheEntry>()
+  private readonly inspectionCache = new Map<string, InspectionCacheEntry>()
 
   constructor(
     private readonly deps: InspectorDeps,
     private readonly dshPaths: DshPaths,
   ) {}
 
-  async inspect(sessionId: string, signal?: AbortSignal): Promise<InspectSessionResponse | undefined> {
+  invalidate(sessionIds: readonly string[]): void {
+    // Clearing all cached inspections guarantees shared attachment/workspace counts stay accurate.
+    this.inspectionCache.clear()
+    for (const id of sessionIds) {
+      this.sessionCache.delete(id)
+    }
+  }
+
+  async inspectForDelete(
+    sessionId: string,
+    options?: { readonly signal?: AbortSignal; readonly skipWorkspaceSize?: boolean },
+  ): Promise<InspectSessionResponse | undefined> {
+    const signal = options?.signal
+    signal?.throwIfAborted()
+    const snapshot = await this.deps.sessionPersistence.stat(sessionId, { signal })
+    if (snapshot === undefined) {
+      this.inspectionCache.delete(sessionId)
+      return undefined
+    }
+
+    const cached = this.inspectionCache.get(sessionId)
+    if (cached && cached.expiresAt >= Date.now() && cached.revision === snapshot.revision) {
+      const activity = await this.resolveActivity(sessionId)
+      return {
+        ...cached.result,
+        activity,
+      }
+    }
+
+    return await this.inspect(sessionId, signal, { skipWorkspaceSize: options?.skipWorkspaceSize })
+  }
+
+  async inspect(
+    sessionId: string,
+    signal?: AbortSignal,
+    options?: InspectOptions,
+  ): Promise<InspectSessionResponse | undefined> {
     signal?.throwIfAborted()
     const snapshot = await this.deps.sessionPersistence.stat(sessionId, { signal })
     if (snapshot === undefined) return undefined
@@ -174,63 +223,72 @@ export class SessionInspector {
     const subagentSessionIds = subagentSnapshots.map(s => s.header.id)
     const familyIdSet = new Set<string>([sessionId, ...subagentSessionIds])
 
-    const mainEvents = await this.readAllEvents(sessionId, signal)
-    const subagentEventLists: MinimalSessionEvent[][] = []
-    for (const subSnap of subagentSnapshots) {
-      try {
-        subagentEventLists.push(await this.readAllEvents(subSnap.header.id, signal))
-      } catch {
-        // Skip unreadable subagent logs cleanly without failing inspection.
-      }
-    }
+    const [mainEvents, subagentEventLists] = await Promise.all([
+      this.readAllEvents(sessionId, signal),
+      Promise.all(subagentSnapshots.map(async (subSnap) => {
+        try {
+          return await this.readAllEvents(subSnap.header.id, signal)
+        } catch {
+          // Skip unreadable subagent logs cleanly without failing inspection.
+          return [] as MinimalSessionEvent[]
+        }
+      })),
+    ])
     const allEvents: MinimalSessionEvent[] = [...mainEvents, ...subagentEventLists.flat()]
 
     const header = snapshot.header
     const cwd = typeof header.cwd === 'string' && header.cwd.length > 0 ? header.cwd : undefined
 
     const sessionDir = await this.resolveSessionDir(sessionId, snapshot)
-    let sessionSizeBytes = sessionDir
-      ? (await computePathSize(sessionDir, 500)).sizeBytes
-      : (snapshot.sizeBytes ?? 0)
+    const subDirResults = await Promise.all(
+      subagentSnapshots.map(subSnap => this.resolveSessionDir(subSnap.header.id, subSnap)),
+    )
 
     const seenDirs = new Set<string>([comparablePath(sessionDir)])
     const subagentSessionDirs: string[] = []
-    for (const subSnap of subagentSnapshots) {
-      const subDir = await this.resolveSessionDir(subSnap.header.id, subSnap)
+    for (const subDir of subDirResults) {
       const cmp = comparablePath(subDir)
       if (!seenDirs.has(cmp)) {
         seenDirs.add(cmp)
         subagentSessionDirs.push(subDir)
-        sessionSizeBytes += (await computePathSize(subDir, 500)).sizeBytes
       }
     }
 
-    const projCachePathSet = new Set<string>()
-    for (const id of familyIdSet) {
-      for (const p of await this.findProjCachePaths(id)) {
-        projCachePathSet.add(p)
-      }
-    }
-    const projCachePaths = [...projCachePathSet]
-    let projCacheSizeBytes = 0
-    for (const p of projCachePaths) {
-      projCacheSizeBytes += (await computePathSize(p, 10)).sizeBytes
-    }
+    const projCachePaths = await this.findProjCachePathsForFamily(familyIdSet)
+
+    const [mainSize, subSizes, projCacheSizes] = await Promise.all([
+      sessionDir
+        ? computePathSize(sessionDir, 500).then(r => r.sizeBytes)
+        : Promise.resolve(snapshot.sizeBytes ?? 0),
+      Promise.all(subagentSessionDirs.map(subDir => computePathSize(subDir, 500).then(r => r.sizeBytes))),
+      Promise.all(projCachePaths.map(p => computePathSize(p, 10).then(r => r.sizeBytes))),
+    ])
+
+    const sessionSizeBytes = mainSize + subSizes.reduce((sum, n) => sum + n, 0)
+    const projCacheSizeBytes = projCacheSizes.reduce((sum, n) => sum + n, 0)
 
     const title = extractTitle(mainEvents, sessionId)
     const rawAttachments = mergeRawAttachments(
       extractAttachments(mainEvents, false),
       ...subagentEventLists.map(evList => extractAttachments(evList, true)),
     )
-    const attachmentUsageMap = await this.buildOtherSessionAttachmentUsage(familyIdSet, allSnapshots, signal)
-    const attachments = await this.resolveAttachments(rawAttachments, attachmentUsageMap)
-
     const rawArtifacts = extractArtifacts(allEvents)
-    const artifacts = await this.resolveArtifacts(rawArtifacts, cwd)
-    const workspace = await this.resolveWorkspaceCandidate(familyIdSet, cwd, allSnapshots, signal)
-    const activity = await this.resolveActivity(sessionId)
 
-    return {
+    const [attachments, artifacts, workspace, activity] = await Promise.all([
+      this.buildOtherSessionAttachmentUsage(familyIdSet, allSnapshots, signal)
+        .then(usageMap => this.resolveAttachments(rawAttachments, usageMap)),
+      this.resolveArtifacts(rawArtifacts, cwd),
+      this.resolveWorkspaceCandidate(
+        familyIdSet,
+        cwd,
+        allSnapshots,
+        signal,
+        options?.skipWorkspaceSize === true,
+      ),
+      this.resolveActivity(sessionId),
+    ])
+
+    const result: InspectSessionResponse = {
       sessionId,
       title,
       createdAt: header.createdAt,
@@ -246,6 +304,16 @@ export class SessionInspector {
       artifacts,
       ...(workspace ? { workspace } : {}),
     }
+
+    if (!options?.skipWorkspaceSize) {
+      this.inspectionCache.set(sessionId, {
+        expiresAt: Date.now() + INSPECTION_CACHE_TTL_MS,
+        revision: snapshot.revision,
+        result,
+      })
+    }
+
+    return result
   }
 
   private async readAllEvents(sessionId: string, signal?: AbortSignal): Promise<MinimalSessionEvent[]> {
@@ -290,23 +358,25 @@ export class SessionInspector {
     return join(this.dshPaths.sessionsDir, sessionId)
   }
 
-  private async findProjCachePaths(sessionId: string): Promise<string[]> {
-    const matches: string[] = []
+  private async findProjCachePathsForFamily(familyIdSet: ReadonlySet<string>): Promise<string[]> {
+    const matches = new Set<string>()
     try {
       const entries = await readdir(this.dshPaths.projCacheSessionsDir, { withFileTypes: true })
       for (const entry of entries) {
-        if (
-          entry.name === sessionId
-          || entry.name === `${sessionId}.json`
-          || entry.name.startsWith(`${sessionId}.`)
-        ) {
-          matches.push(join(this.dshPaths.projCacheSessionsDir, entry.name))
+        const name = entry.name
+        if (familyIdSet.has(name)) {
+          matches.add(join(this.dshPaths.projCacheSessionsDir, name))
+          continue
+        }
+        const dotIdx = name.indexOf('.')
+        if (dotIdx > 0 && familyIdSet.has(name.slice(0, dotIdx))) {
+          matches.add(join(this.dshPaths.projCacheSessionsDir, name))
         }
       }
     } catch {
       // Directory may not exist yet.
     }
-    return matches
+    return [...matches]
   }
 
   private async getCachedSessionScan(
@@ -433,6 +503,17 @@ export class SessionInspector {
     refs: readonly RawAttachmentRef[],
     usageMap: ReadonlyMap<string, { count: number; titles: string[] }>,
   ): Promise<AttachmentCandidate[]> {
+    if (refs.length === 0) return []
+
+    // Read the attachment cache directory once per inspection instead of once per attachment.
+    let cacheEntryNames: string[] = []
+    try {
+      const cacheEntries = await readdir(this.dshPaths.attachmentCacheDir, { withFileTypes: true })
+      cacheEntryNames = cacheEntries.map(entry => entry.name)
+    } catch {
+      // Cache directory absent.
+    }
+
     const results: AttachmentCandidate[] = []
     for (const ref of refs) {
       const match = ATTACHMENT_ID_RE.exec(ref.id)
@@ -486,20 +567,15 @@ export class SessionInspector {
       }
 
       // Check resized image cache variants matching `<digest>*`.
-      try {
-        const cacheEntries = await readdir(this.dshPaths.attachmentCacheDir, { withFileTypes: true })
-        for (const entry of cacheEntries) {
-          if (entry.name.includes(digest)) {
-            const p = join(this.dshPaths.attachmentCacheDir, entry.name)
-            const st = await safeLstat(p)
-            if (st) {
-              existingPathSet.add(p)
-              totalSize += st.size
-            }
+      for (const entryName of cacheEntryNames) {
+        if (entryName.includes(digest)) {
+          const p = join(this.dshPaths.attachmentCacheDir, entryName)
+          const st = await safeLstat(p)
+          if (st) {
+            existingPathSet.add(p)
+            totalSize += st.size
           }
         }
-      } catch {
-        // Cache directory absent.
       }
 
       if (existingPathSet.size === 0) continue
@@ -579,6 +655,7 @@ export class SessionInspector {
     cwd: string | undefined,
     allSnapshots: readonly MinimalSessionSnapshot[],
     signal?: AbortSignal,
+    skipWorkspaceSize = false,
   ): Promise<WorkspaceCandidate | undefined> {
     if (!cwd) return undefined
     const resolvedCwd = resolve(cwd)
@@ -614,7 +691,9 @@ export class SessionInspector {
 
     const st = await safeLstat(resolvedCwd)
     const exists = st?.isDirectory() === true
-    const sizeEstimate = exists ? await computePathSize(resolvedCwd, 1500) : undefined
+    const sizeEstimate = exists && !skipWorkspaceSize
+      ? await computePathSize(resolvedCwd, 1500)
+      : undefined
 
     return {
       path: resolvedCwd,

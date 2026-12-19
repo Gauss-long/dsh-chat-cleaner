@@ -1,6 +1,6 @@
 {
   "name": "dsh-chat-cleaner",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "DeepSeek Harness (DSH) plugin to permanently delete conversations (moving beyond archive-only) with selective cleanup of uploaded attachments, generated files/folders, and bound workspaces.",
   "type": "module",
   "license": "MIT",

@@ -11,6 +11,7 @@ import { SessionInspector, type MinimalSessionActivity } from './host/inspector.
 import { openAuthorizedPath } from './host/opener.ts'
 import { comparablePath } from './host/path-safety.ts'
 import { pruneOrphanArchivedSessions } from './host/pruner.ts'
+import { disposeTrashWorker, warmTrashWorker } from './host/trash.ts'
 
 export const name = 'dsh-chat-cleaner'
 
@@ -181,6 +182,10 @@ export function apply(ctx: Context, config?: CleanerConfig): void {
     return targets
   }
 
+  ctx.effect(() => () => {
+    disposeTrashWorker()
+  }, 'dsh-chat-cleaner: dispose trash worker')
+
   // Prune orphan archivedSessionIds left by deletions in previous app runs.
   void pruneOrphanArchivedSessions(
     {
@@ -230,6 +235,8 @@ export function apply(ctx: Context, config?: CleanerConfig): void {
             writeApiError(nodeRes, 400, { code: 'invalid-request', message: 'sessionId is required' })
             return
           }
+          // Pre-warm the Windows Recycle Bin worker while the user reviews the modal.
+          warmTrashWorker()
           const result = await inspector.inspect(sessionId, controller.signal)
           if (!result) {
             writeApiError(nodeRes, 404, { code: 'session-not-found', message: `Session "${sessionId}" not found` })

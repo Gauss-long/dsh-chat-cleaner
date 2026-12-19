@@ -191,4 +191,122 @@ describe('SessionDeleter & pruner', () => {
     expect(unarchived).toEqual(['sess-1'])
     expect(await readPrunedSessionIds(dshPaths)).toEqual([])
   })
+
+  it('reuses cached inspection on delete with fresh activity checks, re-inspects on revision change, and invalidates cache after delete', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-cc-cache-'))
+    tempRoots.push(root)
+
+    const dshPaths = resolveDshPaths(join(root, '.dsh'))
+    const s1Dir = join(dshPaths.sessionsDir, 'bucket', 'sess-cache')
+    await mkdir(s1Dir, { recursive: true })
+    const s1Log = join(s1Dir, 'session.jsonl')
+    await writeFile(s1Log, 'data', 'utf8')
+
+    let revision = 'rev-1'
+    let activeFlag = false
+    let listCalls = 0
+    let openCalls = 0
+    const records = new Map<string, { snapshot: MinimalSessionSnapshot; events: MinimalSessionEvent[] }>([
+      [
+        'sess-cache',
+        {
+          snapshot: {
+            header: { id: 'sess-cache', createdAt: 1700000000000 },
+            revision,
+            location: { kind: 'jsonl', path: s1Log },
+          },
+          events: [{ type: 'session/title', data: { title: 'Cache Test' } }],
+        },
+      ],
+    ])
+
+    const persistence = {
+      async stat(id: string) {
+        const rec = records.get(id)
+        if (!rec) return undefined
+        return { ...rec.snapshot, revision }
+      },
+      async list() {
+        listCalls += 1
+        return [...records.values()].map(v => ({ ...v.snapshot, revision }))
+      },
+      async open(id: string) {
+        openCalls += 1
+        const rec = records.get(id)
+        if (!rec) throw new Error('missing')
+        return {
+          async read(offset = 0, length = 1000) {
+            return { events: rec.events.slice(offset, offset + length) }
+          },
+          async close() {},
+        }
+      },
+      async flush() {},
+    }
+
+    const inspector = new SessionInspector(
+      {
+        sessionPersistence: persistence,
+        workspaceRegistry: { list: () => [] },
+        checkSessionActivity: async () => (activeFlag ? [{ kind: 'turn' }] : []),
+      },
+      dshPaths,
+    )
+
+    const deleter = new SessionDeleter(
+      inspector,
+      {
+        sessionPersistence: persistence,
+        workspaceRegistry: {
+          async archiveSession() {},
+          async delete() {
+            return true
+          },
+        },
+      },
+      dshPaths,
+    )
+
+    // 1. Initial inspect populates cache.
+    const inspected = await inspector.inspect('sess-cache')
+    expect(inspected?.title).toBe('Cache Test')
+    expect(listCalls).toBe(1)
+    expect(openCalls).toBe(1)
+
+    // 2. deleteSession reuses cached inspection without re-running list()/open(),
+    //    yet still checks fresh activity and blocks deletion.
+    activeFlag = true
+    await expect(
+      deleter.deleteSession({
+        sessionId: 'sess-cache',
+        mode: 'permanent',
+        attachmentIds: [],
+        artifactPaths: [],
+        deleteWorkspace: false,
+      }),
+    ).rejects.toBeInstanceOf(SessionActiveConflictError)
+    expect(listCalls).toBe(1)
+    expect(openCalls).toBe(1)
+
+    // 3. Revision change forces re-inspection before deleting.
+    activeFlag = false
+    revision = 'rev-2'
+    const deletedRes = await deleter.deleteSession({
+      sessionId: 'sess-cache',
+      mode: 'permanent',
+      attachmentIds: [],
+      artifactPaths: [],
+      deleteWorkspace: false,
+    })
+    expect(listCalls).toBe(2)
+    expect(openCalls).toBe(2)
+    expect(deletedRes.failed).toHaveLength(0)
+    expect(existsSync(s1Dir)).toBe(false)
+
+    // 4. After delete, cache is invalidated (even if persistence still returned the snapshot).
+    const afterInspect = await inspector.inspectForDelete('sess-cache')
+    expect(afterInspect).toBeDefined()
+    expect(listCalls).toBe(3)
+    expect(openCalls).toBe(3)
+  })
 })

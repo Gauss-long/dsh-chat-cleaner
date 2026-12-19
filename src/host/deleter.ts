@@ -8,8 +8,8 @@ import type {
 import type { DshPaths } from './dsh-paths.ts'
 import type { SessionInspector } from './inspector.ts'
 import { comparablePath, isProtectedSystemPath } from './path-safety.ts'
-import { recordPrunedSessionId } from './pruner.ts'
-import { pruneEmptyParents, removePath } from './trash.ts'
+import { recordPrunedSessionIds } from './pruner.ts'
+import { pruneEmptyParents, removePaths } from './trash.ts'
 
 export class SessionNotFoundError extends Error {
   readonly code = 'session-not-found'
@@ -41,6 +41,15 @@ export interface DeleterDeps {
   }
 }
 
+interface PlannedRemoval {
+  readonly path: string
+  readonly category: DeletedItemRecord['category']
+  readonly sizeBytes: number
+  readonly sessionIdToPrune?: string
+  readonly attachmentGroupKey?: string
+  readonly isWorkspace?: boolean
+}
+
 export class SessionDeleter {
   constructor(
     private readonly inspector: SessionInspector,
@@ -52,7 +61,10 @@ export class SessionDeleter {
     request: DeleteSessionRequest,
     signal?: AbortSignal,
   ): Promise<DeleteSessionResponse> {
-    const inspection = await this.inspector.inspect(request.sessionId, signal)
+    const inspection = await this.inspector.inspectForDelete(request.sessionId, {
+      signal,
+      skipWorkspaceSize: !request.deleteWorkspace,
+    })
     if (!inspection) {
       throw new SessionNotFoundError(request.sessionId)
     }
@@ -81,94 +93,167 @@ export class SessionDeleter {
       this.deps.logger?.warn('dsh-chat-cleaner: flush before delete warning: %s', error)
     }
 
-    const deleted: DeletedItemRecord[] = []
-    const failed: FailedItemRecord[] = []
+    // 3. Collect all authorized targets into a single ordered removal plan.
+    const plan: PlannedRemoval[] = []
 
-    const tryRemove = async (
-      targetPath: string,
-      category: DeletedItemRecord['category'],
-      sizeBytes: number,
-    ): Promise<boolean> => {
-      if (isProtectedSystemPath(targetPath, this.dshPaths)) {
-        failed.push({ path: targetPath, category, error: 'Refused to remove protected system path' })
-        return false
-      }
-      try {
-        await removePath(targetPath, request.mode)
-        deleted.push({ path: targetPath, category, sizeBytes })
-        return true
-      } catch (error) {
-        failed.push({
-          path: targetPath,
-          category,
-          error: error instanceof Error ? error.message : String(error),
-        })
-        return false
-      }
-    }
-
-    // 3. Always delete session physical directory, descendant subagent dirs, & projection cache.
-    const sessionRemoved = await tryRemove(inspection.sessionDir, 'session', inspection.sessionSizeBytes)
-    if (sessionRemoved) {
-      await recordPrunedSessionId(this.dshPaths, request.sessionId)
-    }
+    plan.push({
+      path: inspection.sessionDir,
+      category: 'session',
+      sizeBytes: inspection.sessionSizeBytes,
+      sessionIdToPrune: request.sessionId,
+    })
 
     for (const subDir of inspection.subagentSessionDirs) {
-      await tryRemove(subDir, 'session', 0)
-    }
-    for (const subId of inspection.subagentSessionIds) {
-      await recordPrunedSessionId(this.dshPaths, subId)
+      plan.push({
+        path: subDir,
+        category: 'session',
+        sizeBytes: 0,
+      })
     }
 
     for (const cachePath of inspection.projCachePaths) {
-      await tryRemove(cachePath, 'projcache', 0)
-    }
-    if (inspection.projCacheSizeBytes > 0) {
-      // Attribute cache bytes cleanly on the first deleted projcache record if present.
-      const firstCache = deleted.find(item => item.category === 'projcache')
-      if (firstCache) {
-        const idx = deleted.indexOf(firstCache)
-        deleted[idx] = { ...firstCache, sizeBytes: inspection.projCacheSizeBytes }
-      }
+      plan.push({
+        path: cachePath,
+        category: 'projcache',
+        sizeBytes: 0,
+      })
     }
 
-    // 4. Delete authorized attachments only (never trust arbitrary client paths).
+    // Authorized attachments only (never trust arbitrary client paths).
     const requestedAttachmentIds = new Set(request.attachmentIds)
     for (const candidate of inspection.attachments) {
       if (!requestedAttachmentIds.has(candidate.id)) continue
       if (candidate.sharedByOtherSessions && request.allowSharedAttachments !== true) continue
 
       const allPaths = [candidate.path, ...candidate.extraPaths]
-      let recordedBytes = false
       for (const attPath of allPaths) {
-        const ok = await tryRemove(attPath, 'attachment', recordedBytes ? 0 : candidate.sizeBytes)
-        if (ok) {
-          recordedBytes = true
-          await pruneEmptyParents(dirname(attPath), this.dshPaths.attachmentsRoot)
-        }
+        plan.push({
+          path: attPath,
+          category: 'attachment',
+          sizeBytes: candidate.sizeBytes,
+          attachmentGroupKey: candidate.id,
+        })
       }
     }
 
-    // 5. Delete authorized generated artifacts only.
+    // Authorized generated artifacts only.
     const requestedArtifacts = new Set(request.artifactPaths.map(p => comparablePath(p)))
     for (const artifact of inspection.artifacts) {
       if (!requestedArtifacts.has(comparablePath(artifact.path))) continue
-      await tryRemove(artifact.path, 'artifact', artifact.sizeBytes)
+      plan.push({
+        path: artifact.path,
+        category: 'artifact',
+        sizeBytes: artifact.sizeBytes,
+      })
     }
 
-    // 6. Optional workspace/CWD directory deletion (explicit opt-in).
-    let workspaceRemoved = false
+    // Optional workspace/CWD directory deletion (explicit opt-in).
     if (request.deleteWorkspace && inspection.workspace?.exists) {
       const ws = inspection.workspace
-      workspaceRemoved = await tryRemove(ws.path, 'workspace', ws.approxSizeBytes ?? 0)
-      if (workspaceRemoved && ws.workspaceId && ws.otherSessionCount === 0) {
-        try {
-          await this.deps.workspaceRegistry.delete(ws.workspaceId)
-        } catch (error) {
-          this.deps.logger?.warn('dsh-chat-cleaner: failed to remove workspace entry %s: %s', ws.workspaceId, error)
+      plan.push({
+        path: ws.path,
+        category: 'workspace',
+        sizeBytes: ws.approxSizeBytes ?? 0,
+        isWorkspace: true,
+      })
+    }
+
+    const deleted: DeletedItemRecord[] = []
+    const failed: FailedItemRecord[] = []
+    const allowed: PlannedRemoval[] = []
+
+    for (const item of plan) {
+      if (isProtectedSystemPath(item.path, this.dshPaths)) {
+        failed.push({
+          path: item.path,
+          category: item.category,
+          error: 'Refused to remove protected system path',
+        })
+      } else {
+        allowed.push(item)
+      }
+    }
+
+    // 4. Execute one batched filesystem / Recycle Bin removal call.
+    const batchResults = await removePaths(allowed.map(item => item.path), request.mode)
+
+    let sessionRemoved = false
+    let workspaceRemoved = false
+    const attachmentRecorded = new Set<string>()
+    const attachmentParentDirs = new Set<string>()
+
+    for (let i = 0; i < allowed.length; i += 1) {
+      const item = allowed[i]!
+      const res = batchResults[i]
+      if (res?.ok) {
+        let sizeBytes = item.sizeBytes
+        if (item.attachmentGroupKey !== undefined) {
+          if (attachmentRecorded.has(item.attachmentGroupKey)) {
+            sizeBytes = 0
+          } else {
+            attachmentRecorded.add(item.attachmentGroupKey)
+          }
+          attachmentParentDirs.add(dirname(item.path))
+        }
+        deleted.push({ path: item.path, category: item.category, sizeBytes })
+        if (item.sessionIdToPrune === request.sessionId) {
+          sessionRemoved = true
+        }
+        if (item.isWorkspace) {
+          workspaceRemoved = true
+        }
+      } else {
+        failed.push({
+          path: item.path,
+          category: item.category,
+          error: res?.error ?? 'Failed to remove path',
+        })
+      }
+    }
+
+    if (inspection.projCacheSizeBytes > 0) {
+      // Attribute cache bytes cleanly on the first deleted projcache record if present.
+      const firstCacheIdx = deleted.findIndex(item => item.category === 'projcache')
+      if (firstCacheIdx !== -1) {
+        deleted[firstCacheIdx] = {
+          ...deleted[firstCacheIdx]!,
+          sizeBytes: inspection.projCacheSizeBytes,
         }
       }
     }
+
+    // 5. Batch record pruned session IDs in a single file write.
+    const idsToPrune: string[] = []
+    if (sessionRemoved) {
+      idsToPrune.push(request.sessionId)
+    }
+    idsToPrune.push(...inspection.subagentSessionIds)
+    await recordPrunedSessionIds(this.dshPaths, idsToPrune)
+
+    // 6. Prune empty attachment parent directories concurrently.
+    if (attachmentParentDirs.size > 0) {
+      await Promise.all(
+        [...attachmentParentDirs].map(parentDir =>
+          pruneEmptyParents(parentDir, this.dshPaths.attachmentsRoot),
+        ),
+      )
+    }
+
+    // 7. Remove empty workspace registry record when requested and unshared.
+    if (workspaceRemoved && inspection.workspace?.workspaceId && inspection.workspace.otherSessionCount === 0) {
+      try {
+        await this.deps.workspaceRegistry.delete(inspection.workspace.workspaceId)
+      } catch (error) {
+        this.deps.logger?.warn(
+          'dsh-chat-cleaner: failed to remove workspace entry %s: %s',
+          inspection.workspace.workspaceId,
+          error,
+        )
+      }
+    }
+
+    // 8. Invalidate inspection and scan caches so subsequent checks reflect reality.
+    this.inspector.invalidate([request.sessionId, ...inspection.subagentSessionIds])
 
     const freedBytes = deleted.reduce((sum, item) => sum + item.sizeBytes, 0)
     return {

@@ -24,12 +24,27 @@ export async function readPrunedSessionIds(paths: DshPaths): Promise<string[]> {
   return []
 }
 
-export async function recordPrunedSessionId(paths: DshPaths, sessionId: string): Promise<void> {
+export async function recordPrunedSessionIds(paths: DshPaths, sessionIds: readonly string[]): Promise<void> {
+  const uniqueIncoming: string[] = []
+  for (const id of sessionIds) {
+    if (id.length > 0 && !uniqueIncoming.includes(id)) {
+      uniqueIncoming.push(id)
+    }
+  }
+  if (uniqueIncoming.length === 0) return
+
   const existing = await readPrunedSessionIds(paths)
-  if (existing.includes(sessionId)) return
-  const next: PrunedSessionsStore = { sessionIds: [...existing, sessionId] }
+  const existingSet = new Set(existing)
+  const added = uniqueIncoming.filter(id => !existingSet.has(id))
+  if (added.length === 0) return
+
+  const next: PrunedSessionsStore = { sessionIds: [...existing, ...added] }
   await mkdir(dirname(paths.prunedSessionsFile), { recursive: true })
   await writeFile(paths.prunedSessionsFile, JSON.stringify(next, null, 2), 'utf8')
+}
+
+export async function recordPrunedSessionId(paths: DshPaths, sessionId: string): Promise<void> {
+  await recordPrunedSessionIds(paths, [sessionId])
 }
 
 export async function writePrunedSessionIds(paths: DshPaths, sessionIds: readonly string[]): Promise<void> {
