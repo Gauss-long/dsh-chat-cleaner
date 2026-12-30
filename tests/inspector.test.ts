@@ -524,4 +524,147 @@ describe('SessionInspector', () => {
     expect(result?.attachments[0]?.sharedSessionTitles).toEqual(['Warm Peer'])
     expect(openedDuringInspect).toEqual(['w1'])
   })
+
+  it('supports DSH 0.4.x workspaces using defaultEnvironmentId, environments.mainDirectory, and resolveBySession', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-cc-v04-ws-'))
+    tempRoots.push(root)
+
+    const dshPaths = resolveDshPaths(join(root, '.dsh'))
+    const workspaceDir = join(root, 'shared-dir')
+    await mkdir(workspaceDir, { recursive: true })
+    await mkdir(dshPaths.storagesDir, { recursive: true })
+    await writeFile(
+      join(dshPaths.storagesDir, 'workspace.json'),
+      JSON.stringify({
+        unit: { name: 'workspace', version: 3 },
+        global: { defaultWorkspaceId: 'ws-owner' },
+        tables: {
+          environments: {
+            'env-1': { resources: [{ kind: 'dir', path: workspaceDir }] },
+            'env-2': { resources: [{ kind: 'dir', path: workspaceDir }] },
+          },
+        },
+      }),
+      'utf8',
+    )
+
+    const sDir = join(dshPaths.sessionsDir, 'bucket', 'v04-sess')
+    await mkdir(sDir, { recursive: true })
+    const sLog = join(sDir, 'session.jsonl')
+    await writeFile(sLog, '{"type":"header"}\n', 'utf8')
+
+    const records = new Map<string, { snapshot: MinimalSessionSnapshot; events: MinimalSessionEvent[] }>([
+      [
+        'v04-sess',
+        {
+          snapshot: {
+            header: { id: 'v04-sess', createdAt: 1700000000000, cwd: workspaceDir },
+            revision: 'rev-v04',
+            location: { kind: 'jsonl', path: sLog },
+          },
+          events: [{ type: 'session/title', data: { title: 'DSH 0.4 Session' } }],
+        },
+      ],
+    ])
+
+    const wsFirst = {
+      id: 'ws-other',
+      title: 'Other Workspace',
+      defaultEnvironmentId: 'env-1',
+      sessionIds: [] as string[],
+    }
+    const wsOwner = {
+      id: 'ws-owner',
+      title: 'Owner Workspace',
+      defaultEnvironmentId: 'env-2',
+      sessionIds: ['v04-sess'],
+    }
+
+    const inspector = new SessionInspector(
+      {
+        sessionPersistence: makeMockPersistence(records),
+        workspaceRegistry: {
+          list: () => [wsFirst, wsOwner],
+          environments: {
+            mainDirectory(id: string) {
+              if (id === 'env-1' || id === 'env-2') return workspaceDir
+              throw new Error(`Unknown env ${id}`)
+            },
+          },
+          resolveBySession(id: string) {
+            return id === 'v04-sess' ? wsOwner : undefined
+          },
+        },
+      },
+      dshPaths,
+    )
+
+    const result = await inspector.inspect('v04-sess')
+    expect(result?.workspace?.workspaceId).toBe('ws-owner')
+    expect(result?.workspace?.workspaceTitle).toBe('Owner Workspace')
+    expect(result?.workspace?.isDefaultWorkspace).toBe(true)
+    expect(result?.workspace?.exists).toBe(true)
+  })
+
+  it('falls back to workspace.json tables.environments and ignores unresolvable workspaces without throwing', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-cc-v04-fallback-'))
+    tempRoots.push(root)
+
+    const dshPaths = resolveDshPaths(join(root, '.dsh'))
+    const workspaceDir = join(root, 'disk-env-dir')
+    await mkdir(workspaceDir, { recursive: true })
+    await mkdir(dshPaths.storagesDir, { recursive: true })
+    await writeFile(
+      join(dshPaths.storagesDir, 'workspace.json'),
+      JSON.stringify({
+        unit: { name: 'workspace', version: 3 },
+        global: { defaultWorkspaceId: 'ws-disk' },
+        tables: {
+          environments: {
+            'env-disk': { resources: [{ kind: 'dir', path: workspaceDir }] },
+          },
+        },
+      }),
+      'utf8',
+    )
+
+    const sDir = join(dshPaths.sessionsDir, 'bucket', 'v04-fb')
+    await mkdir(sDir, { recursive: true })
+    const sLog = join(sDir, 'session.jsonl')
+    await writeFile(sLog, '{"type":"header"}\n', 'utf8')
+
+    const records = new Map<string, { snapshot: MinimalSessionSnapshot; events: MinimalSessionEvent[] }>([
+      [
+        'v04-fb',
+        {
+          snapshot: {
+            header: { id: 'v04-fb', createdAt: 1700000000000, cwd: workspaceDir },
+            revision: 'rev-fb',
+            location: { kind: 'jsonl', path: sLog },
+          },
+          events: [{ type: 'session/title', data: { title: 'Disk Fallback' } }],
+        },
+      ],
+    ])
+
+    const inspector = new SessionInspector(
+      {
+        sessionPersistence: makeMockPersistence(records),
+        workspaceRegistry: {
+          // First workspace has neither `path` nor a resolvable environment; must not throw.
+          list: () => [
+            { id: 'ws-broken', title: 'Broken', sessionIds: [] },
+            { id: 'ws-disk', title: 'Disk Env WS', defaultEnvironmentId: 'env-disk', sessionIds: ['v04-fb'] },
+          ],
+        },
+      },
+      dshPaths,
+    )
+
+    const result = await inspector.inspect('v04-fb')
+    expect(result?.workspace?.workspaceId).toBe('ws-disk')
+    expect(result?.workspace?.workspaceTitle).toBe('Disk Env WS')
+    expect(result?.workspace?.isDefaultWorkspace).toBe(true)
+    expect(result?.workspace?.exists).toBe(true)
+  })
 })

@@ -47,9 +47,25 @@ export interface MinimalSessionPersistence {
   flush(): Promise<void>
 }
 
+export interface MinimalEnvironmentResource {
+  readonly kind: string
+  readonly path?: string
+}
+
+export interface MinimalEnvironment {
+  readonly id: string
+  readonly resources?: readonly MinimalEnvironmentResource[]
+}
+
+export interface MinimalEnvironmentStore {
+  mainDirectory?(id: string): string
+  get?(id: string): MinimalEnvironment | undefined
+}
+
 export interface MinimalWorkspace {
   readonly id: string
-  readonly path: string
+  readonly path?: string
+  readonly defaultEnvironmentId?: string
   readonly title: string
   readonly sessionIds: readonly string[]
 }
@@ -62,6 +78,8 @@ export interface InspectorDeps {
   readonly sessionPersistence: MinimalSessionPersistence
   readonly workspaceRegistry: {
     list(): readonly MinimalWorkspace[]
+    readonly environments?: MinimalEnvironmentStore
+    resolveBySession?(sessionId: string): MinimalWorkspace | undefined
   }
   readonly sessions?: {
     get(id: string): unknown
@@ -465,6 +483,7 @@ export class SessionInspector {
             .then(usageMap => this.resolveAttachments(rawAttachments, usageMap)),
       this.resolveArtifacts(rawArtifacts, cwd),
       this.resolveWorkspaceCandidate(
+        sessionId,
         familyIdSet,
         cwd,
         allSnapshots,
@@ -880,7 +899,44 @@ export class SessionInspector {
       .sort((a, b) => a.relativePath.localeCompare(b.relativePath))
   }
 
+  private resolveWorkspaceMainDir(
+    ws: MinimalWorkspace,
+    diskEnvDirs: ReadonlyMap<string, string>,
+  ): string | undefined {
+    // DSH 0.3.x stores `path` directly on the Workspace object.
+    if (typeof ws.path === 'string' && ws.path.length > 0) {
+      return ws.path
+    }
+    // DSH 0.4.x replaced `path` with `defaultEnvironmentId` resolved via `environments`.
+    const envId = ws.defaultEnvironmentId
+    if (typeof envId !== 'string' || envId.length === 0) {
+      return undefined
+    }
+    const envStore = this.deps.workspaceRegistry.environments
+    if (envStore?.mainDirectory) {
+      try {
+        const dir = envStore.mainDirectory(envId)
+        if (typeof dir === 'string' && dir.length > 0) return dir
+      } catch {
+        // Environment may be unavailable or unknown; fall through to get() / disk fallback.
+      }
+    }
+    if (envStore?.get) {
+      try {
+        const env = envStore.get(envId)
+        const dir = env?.resources?.find(
+          r => r?.kind === 'dir' && typeof r.path === 'string' && r.path.length > 0,
+        )?.path
+        if (dir) return dir
+      } catch {
+        // Fall through to disk fallback.
+      }
+    }
+    return diskEnvDirs.get(envId)
+  }
+
   private async resolveWorkspaceCandidate(
+    sessionId: string,
     familyIdSet: ReadonlySet<string>,
     cwd: string | undefined,
     allSnapshots: readonly MinimalSessionSnapshot[],
@@ -893,8 +949,19 @@ export class SessionInspector {
 
     const cmpCwd = comparablePath(resolvedCwd)
     const workspaces = this.deps.workspaceRegistry.list()
-    const matched = workspaces.find(ws => comparablePath(ws.path) === cmpCwd)
-    const defaultWorkspaceId = await this.readDefaultWorkspaceId()
+    const storeMeta = await this.readWorkspaceStoreMeta()
+
+    const matchesCwd = (ws: MinimalWorkspace): boolean => {
+      const mainDir = this.resolveWorkspaceMainDir(ws, storeMeta.environmentMainDirs)
+      return typeof mainDir === 'string' && mainDir.length > 0 && comparablePath(mainDir) === cmpCwd
+    }
+
+    const bySession = this.deps.workspaceRegistry.resolveBySession?.(sessionId)
+    const matched = (bySession && matchesCwd(bySession))
+      ? bySession
+      : workspaces.find(matchesCwd)
+
+    const defaultWorkspaceId = storeMeta.defaultWorkspaceId
     const isDefaultWorkspace = matched !== undefined
       ? (defaultWorkspaceId !== undefined ? matched.id === defaultWorkspaceId : matched.title === 'default-workspace')
       : basename(resolvedCwd) === 'default-workspace'
@@ -905,7 +972,8 @@ export class SessionInspector {
       .filter(snap =>
         !familyIdSet.has(snap.header.id)
         && snap.header.origin !== 'subagent'
-        && snap.header.cwd
+        && typeof snap.header.cwd === 'string'
+        && snap.header.cwd.length > 0
         && comparablePath(snap.header.cwd) === cmpCwd,
       )
       .sort((a, b) => b.header.createdAt - a.header.createdAt)
@@ -938,14 +1006,42 @@ export class SessionInspector {
     }
   }
 
-  private async readDefaultWorkspaceId(): Promise<string | undefined> {
+  private async readWorkspaceStoreMeta(): Promise<{
+    defaultWorkspaceId?: string
+    environmentMainDirs: Map<string, string>
+  }> {
+    const environmentMainDirs = new Map<string, string>()
     try {
       const raw = await readFile(join(this.dshPaths.storagesDir, 'workspace.json'), 'utf8')
-      const parsed = JSON.parse(raw) as { global?: { defaultWorkspaceId?: unknown } }
+      const parsed = JSON.parse(raw) as {
+        global?: { defaultWorkspaceId?: unknown }
+        tables?: {
+          environments?: Record<string, { resources?: Array<{ kind?: unknown; path?: unknown }> }>
+        }
+      }
       const id = parsed?.global?.defaultWorkspaceId
-      return typeof id === 'string' && id.length > 0 ? id : undefined
+      const defaultWorkspaceId = typeof id === 'string' && id.length > 0 ? id : undefined
+
+      const envs = parsed?.tables?.environments
+      if (envs && typeof envs === 'object') {
+        for (const [envId, envRecord] of Object.entries(envs)) {
+          const resources = envRecord?.resources
+          if (!Array.isArray(resources)) continue
+          const dir = resources.find(
+            r => r?.kind === 'dir' && typeof r.path === 'string' && r.path.length > 0,
+          )?.path
+          if (typeof dir === 'string') {
+            environmentMainDirs.set(envId, dir)
+          }
+        }
+      }
+
+      return {
+        ...(defaultWorkspaceId !== undefined ? { defaultWorkspaceId } : {}),
+        environmentMainDirs,
+      }
     } catch {
-      return undefined
+      return { environmentMainDirs }
     }
   }
 
